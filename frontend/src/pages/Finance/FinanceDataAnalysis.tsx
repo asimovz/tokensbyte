@@ -6,7 +6,7 @@
  */
 
 import React, { useEffect, useState, useCallback } from 'react';
-import { Card, DatePicker, Row, Col, Typography, Spin, Segmented, Space, Button, message, Tooltip as AntTooltip } from 'antd';
+import { Card, DatePicker, Row, Col, Typography, Spin, Segmented, Space, Button, message, Tooltip as AntTooltip, Modal } from 'antd';
 import { Download } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import request from '../../utils/request';
@@ -88,6 +88,11 @@ const FinanceDataAnalysis: React.FC = () => {
   const [independentModelData, setIndependentModelData] = useState<FinanceModelStat[] | null>(null);
   const [modelLoading, setModelLoading] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [exportOpen, setExportOpen] = useState(false);
+  const [exportRange, setExportRange] = useState<[dayjs.Dayjs, dayjs.Dayjs]>([
+    dayjs().subtract(1, 'day').startOf('day'),
+    dayjs().startOf('hour'),
+  ]);
 
   const fetchData = async (start: string, end: string) => {
     setLoading(true);
@@ -143,11 +148,18 @@ const FinanceDataAnalysis: React.FC = () => {
     fetchModelStats(modelRangeMode);
   }, [modelRangeMode, fetchModelStats]);
 
-  // 导出窗口由后端固定为「站点时区昨天 0 点 → 此刻」，不吃上方日期选择
   const handleExport = async () => {
+    const range = exportRange;
+    if (!range?.[0] || !range?.[1]) {
+      message.warning('请选择导出时间范围');
+      return;
+    }
+    const startTime = range[0].startOf('hour').format('YYYY-MM-DDTHH:00:00');
+    const endTime = range[1].startOf('hour').format('YYYY-MM-DDTHH:00:00');
     setExporting(true);
     try {
       const resp = await request.get('/finance/usage-export', {
+        params: { start_time: startTime, end_time: endTime },
         responseType: 'blob',
         skipErrorHandler: true,
       } as any) as any;
@@ -160,9 +172,10 @@ const FinanceDataAnalysis: React.FC = () => {
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `${dayjs().subtract(1, 'day').format('YYYY-MM-DD')}-${dayjs().format('YYYY-MM-DD')} 各用户模型用量明细.xlsx`;
+      a.download = `${range[0].format('YYYY-MM-DD')}-${range[1].format('YYYY-MM-DD')} 各用户模型用量明细.xlsx`;
       a.click();
       URL.revokeObjectURL(url);
+      setExportOpen(false);
       message.success('导出成功');
     } catch (e: any) {
       if (e?.response?.data) {
@@ -203,13 +216,41 @@ const FinanceDataAnalysis: React.FC = () => {
             }}
             allowClear={false}
           />
-          <AntTooltip title="导出「昨天 0 点至此刻」的用户 × 模型 × 供应商用量明细，与上方日期选择无关">
-            <Button icon={<Download size={14} />} loading={exporting} onClick={handleExport}>
+          <AntTooltip title="导出用户 × 模型 × 供应商用量明细">
+            <Button icon={<Download size={14} />} onClick={() => setExportOpen(true)}>
               导出用量明细
             </Button>
           </AntTooltip>
         </Space>
       </div>
+
+      <Modal
+        title="导出用量明细"
+        open={exportOpen}
+        onOk={handleExport}
+        onCancel={() => { if (!exporting) setExportOpen(false); }}
+        confirmLoading={exporting}
+        okText="导出"
+        cancelText="取消"
+        width={520}
+        destroyOnHidden
+      >
+        <div style={{ marginBottom: 12, color: textColor }}>选择导出时间范围</div>
+        <RangePicker
+          value={exportRange}
+          onChange={(val) => {
+            if (val && val[0] && val[1]) setExportRange([val[0], val[1]]);
+          }}
+          allowClear={false}
+          showTime={{ format: 'HH' }}
+          format="YYYY-MM-DD HH:00"
+          placeholder={['开始日期和时间', '结束日期和时间']}
+          style={{ width: '100%' }}
+        />
+        <div style={{ marginTop: 12, color: isDark ? 'rgba(255,255,255,0.45)' : 'rgba(0,0,0,0.45)' }}>
+          时间精确到小时，结束小时包含在内；此时间范围与上方图表筛选无关。
+        </div>
+      </Modal>
 
       <Spin spinning={loading}>
         <Row gutter={[24, 24]}>
