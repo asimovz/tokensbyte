@@ -992,10 +992,10 @@ fn is_access_side_err(err: &AppError) -> bool {
     }
 }
 
-/// 上游客户端侧 HTTP：仍切换，但不熔断
+/// 上游客户端侧 HTTP 或能力不匹配：仍切换，但不熔断
 #[inline]
 fn is_client_side_http_status(status: u16) -> bool {
-    matches!(status, 400 | 402 | 403 | 422)
+    matches!(status, 400 | 402 | 403 | 404 | 405 | 422 | 501)
 }
 
 /// 上游把请求形态本身拒了（体积超限 / 媒体类型不支持）：换一家同样失败
@@ -1004,7 +1004,7 @@ fn is_passthrough_http_status(status: u16) -> bool {
     matches!(status, 413 | 415)
 }
 
-/// 仅 HA 子渠且策略开启时 exclude（并可能熔断）；黑名单命中则停止切换；400/402/403/422 只切换不熔断；413/415 直返客户
+/// 仅 HA 子渠且策略开启时 exclude（并可能熔断）；黑名单命中则停止切换；400/402/403/404/405/422/501 只切换不熔断；413/415 直返客户
 fn try_failover(
     state: &Arc<AppState>,
     failover_on: bool,
@@ -1203,5 +1203,30 @@ fn read_policy_i32(
     match n.as_i64() {
         Some(value) => i32::try_from(value).ok(),
         None => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_client_side_http_status;
+
+    #[test]
+    fn client_side_and_capability_errors_switch_without_meltdown() {
+        for status in [400, 402, 403, 404, 405, 422, 501] {
+            assert!(
+                is_client_side_http_status(status),
+                "status {status} should switch without meltdown"
+            );
+        }
+    }
+
+    #[test]
+    fn upstream_health_errors_still_meltdown() {
+        for status in [401, 409, 413, 415, 429, 500, 502, 503, 504] {
+            assert!(
+                !is_client_side_http_status(status),
+                "status {status} should not be classified as client-side"
+            );
+        }
     }
 }
