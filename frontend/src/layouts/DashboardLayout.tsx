@@ -1061,9 +1061,9 @@ const DashboardLayout: React.FC<DashboardLayoutProps> = ({ isUserEnd = false }) 
                   icon={<InfoCircleOutlined style={{ fontSize: '18px' }} />}
                   style={{ color: themeMode === 'light' ? 'rgba(0,0,0,0.65)' : 'rgba(255,255,255,0.65)', width: '100%', display: 'flex', alignItems: 'center', justifyContent: collapsed ? 'center' : 'flex-start' }}
                   onClick={showSystemAbout}
-                  title={`${t('menu.system_about')}${settings?.is_open_source ? t('menu.edition_oss') : t('menu.edition_commercial')}`}
+                  title={t('menu.system_about')}
                 >
-                  {(!collapsed) && <span style={{ marginLeft: 8 }}>{t('menu.system_about')}{settings?.is_open_source ? t('menu.edition_oss') : t('menu.edition_commercial')}</span>}
+                  {(!collapsed) && <span style={{ marginLeft: 8 }}>{t('menu.system_about')}</span>}
                 </Button>
               </div>
             )}
