@@ -19,7 +19,7 @@ use axum::Json;
 use chrono::{Datelike, NaiveDate, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
@@ -52,6 +52,110 @@ pub fn merge_model_discounts(raw: &Option<String>, updates: &[(String, f64)]) ->
         map.insert(mid.clone(), *discount);
     }
     serde_json::to_string(&map).unwrap_or_else(|_| "{}".to_string())
+}
+
+/// 同一个对外模型的分组键：`model_id + type_id`。`mid` 才是折扣 JSON 的物理键。
+pub fn model_group_key(model_id: &str, type_id: i64) -> String {
+    format!("{}::{}", model_id, type_id)
+}
+
+struct ModelGroupRow {
+    source_mid: String,
+    group_key: String,
+    sibling_mid: String,
+}
+
+/// 纯函数：把按物理 `mid` 填写的折扣补齐成「同 `model_id + type_id` 的全部启用变体」。
+/// `rows` 来自数据库：source_mid / group_key / sibling_mid。
+fn expand_discounts_by_model_group(
+    incoming: &BTreeMap<String, f64>,
+    rows: &[ModelGroupRow],
+) -> Result<BTreeMap<String, f64>, String> {
+    let mut out = incoming.clone();
+    let mut group_values: BTreeMap<String, (String, f64)> = BTreeMap::new();
+
+    for row in rows {
+        let Some(value) = incoming.get(&row.source_mid).copied() else {
+            continue;
+        };
+        match group_values.get(&row.group_key) {
+            Some((mid, old)) if (old - value).abs() > 1e-9 => {
+                return Err(format!(
+                    "同一模型（{}）的变体折扣不一致：{}={}，{}={}；请按模型分组填写同一个折扣",
+                    row.group_key, mid, old, row.source_mid, value
+                ));
+            }
+            _ => {
+                group_values.insert(row.group_key.clone(), (row.source_mid.clone(), value));
+            }
+        }
+    }
+
+    for row in rows {
+        if let Some((_, value)) = group_values.get(&row.group_key) {
+            out.insert(row.sibling_mid.clone(), *value);
+        }
+    }
+    Ok(out)
+}
+
+async fn fetch_model_group_rows(
+    state: &Arc<AppState>,
+    mids: &[String],
+) -> AppResult<Vec<ModelGroupRow>> {
+    if mids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sql = state.db.format_query(
+        "SELECT m1.mid AS source_mid, \
+                m1.model_id || '::' || COALESCE(m1.type_id, 0)::text AS group_key, \
+                m2.mid AS sibling_mid \
+         FROM models m1 \
+         JOIN models m2 ON m2.model_id = m1.model_id \
+             AND COALESCE(m2.type_id, 0) = COALESCE(m1.type_id, 0) \
+         WHERE m1.mid = ANY(?) AND m2.is_active = 1",
+    );
+    let rows = sqlx::query(&sql)
+        .bind(mids.to_vec())
+        .fetch_all(&state.db.pool)
+        .await?;
+    Ok(rows
+        .iter()
+        .map(|row| ModelGroupRow {
+            source_mid: row.get("source_mid"),
+            group_key: row.get("group_key"),
+            sibling_mid: row.get("sibling_mid"),
+        })
+        .collect())
+}
+
+/// 保存前把模型折扣按逻辑模型补齐到全部启用变体，避免 HA 分流命中没配折扣的同名变体。
+pub async fn normalize_model_discounts(
+    state: &Arc<AppState>,
+    incoming: &BTreeMap<String, f64>,
+) -> AppResult<BTreeMap<String, f64>> {
+    if incoming.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let mids: Vec<String> = incoming.keys().cloned().collect();
+    let rows = fetch_model_group_rows(state, &mids).await?;
+    expand_discounts_by_model_group(incoming, &rows).map_err(AppError::BadRequest)
+}
+
+/// 把若干 `mid` 扩展成它们所属逻辑模型的全部启用变体；无法识别的 `mid` 原样保留。
+pub async fn expand_model_group_mids(
+    state: &Arc<AppState>,
+    mids: &[String],
+) -> AppResult<Vec<String>> {
+    if mids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = fetch_model_group_rows(state, mids).await?;
+    let mut out: BTreeSet<String> = mids.iter().cloned().collect();
+    for row in rows {
+        out.insert(row.sibling_mid);
+    }
+    Ok(out.into_iter().collect())
 }
 
 /// 站点时区的「今天」。预约的生效判定、0 点睡眠都以此为准，用 UTC 会和日统计的日界错开。
@@ -277,6 +381,9 @@ pub async fn list_user_discount_schedules(
 #[derive(Deserialize)]
 pub struct CreateScheduleRequest {
     pub model_mid: String,
+    /// 逻辑模型下的全部变体；为空时退回 `model_mid`，服务端仍会自动补齐同组变体
+    #[serde(default)]
+    pub model_mids: Option<Vec<String>>,
     pub discount: f64,
     /// `YYYY-MM-DD`，站点时区该自然日 0 点生效，必须晚于今天
     pub effective_date: Option<String>,
@@ -285,6 +392,8 @@ pub struct CreateScheduleRequest {
 #[derive(Serialize)]
 pub struct CreateScheduleResponse {
     pub id: i64,
+    pub ids: Vec<i64>,
+    pub model_mids: Vec<String>,
     pub effective_date: String,
 }
 
@@ -294,8 +403,19 @@ pub async fn create_discount_schedule(
     Path(id): Path<String>,
     Json(request): Json<CreateScheduleRequest>,
 ) -> AppResult<Json<CreateScheduleResponse>> {
-    let mid = request.model_mid.trim().to_string();
-    if mid.is_empty() {
+    let requested: Vec<String> = {
+        let list = match request.model_mids {
+            Some(ref l) if !l.is_empty() => l.clone(),
+            _ => vec![request.model_mid.clone()],
+        };
+        list.into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    };
+    if requested.is_empty() {
         return Err(AppError::BadRequest("请先选择模型".to_string()));
     }
     if !(request.discount > DISCOUNT_MIN && request.discount <= DISCOUNT_MAX) {
@@ -333,58 +453,85 @@ pub async fn create_discount_schedule(
         return Err(AppError::NotFound("用户不存在".to_string()));
     }
 
+    let mids = expand_model_group_mids(&state, &requested).await?;
+    let pending_sql = state.db.format_query(
+        "SELECT model_mid FROM user_model_discount_schedules \
+         WHERE user_id = ? AND status = 'pending' AND effective_date = ? AND model_mid = ANY(?)",
+    );
+    let pending: Vec<String> = sqlx::query_scalar(&pending_sql)
+        .bind(&id)
+        .bind(effective_date)
+        .bind(&mids)
+        .fetch_all(&state.db.pool)
+        .await?;
+    if !pending.is_empty() {
+        return Err(AppError::Conflict(format!(
+            "以下模型变体在 {} 已有待生效预约，请先取消：{}",
+            effective_date.format("%Y-%m-%d"),
+            pending.join("、")
+        )));
+    }
+
     let insert_sql = state.db.format_query(
         "INSERT INTO user_model_discount_schedules \
          (user_id, model_mid, discount, effective_date, status, created_by, created_at) \
          VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id",
     );
     let mut tx = state.db.pool.begin().await?;
-    let inserted = sqlx::query(&insert_sql)
-        .bind(&id)
-        .bind(&mid)
-        .bind(request.discount)
-        .bind(effective_date)
-        .bind("pending")
-        .bind(&claims.username)
-        .bind(&now_stamp)
-        .fetch_optional(&mut *tx)
-        .await;
-    let schedule_id = match inserted {
-        Ok(Some(row)) => row.get::<i64, _>("id"),
-        Ok(None) => {
-            return Err(AppError::BadRequest(
-                "预约创建失败，请重试".to_string(),
-            ))
-        }
-        Err(e) => {
-            // 部分唯一索引 uq_umds_pending 命中 = 同用户同模型同日期已有待生效预约
-            let duplicated = matches!(
-                &e,
-                sqlx::Error::Database(db) if db.code().as_deref() == Some("23505")
-            );
-            if duplicated {
-                return Err(AppError::Conflict(format!(
-                    "模型 {} 在 {} 已有一条待生效预约，请先取消它",
-                    mid,
-                    effective_date.format("%Y-%m-%d")
-                )));
+    let mut ids = Vec::with_capacity(mids.len());
+    for mid in &mids {
+        let inserted = sqlx::query(&insert_sql)
+            .bind(&id)
+            .bind(mid)
+            .bind(request.discount)
+            .bind(effective_date)
+            .bind("pending")
+            .bind(&claims.username)
+            .bind(&now_stamp)
+            .fetch_optional(&mut *tx)
+            .await;
+        match inserted {
+            Ok(Some(row)) => ids.push(row.get::<i64, _>("id")),
+            Ok(None) => {
+                return Err(AppError::BadRequest(
+                    "预约创建失败，请重试".to_string(),
+                ))
             }
-            return Err(e.into());
+            Err(e) => {
+                // 部分唯一索引 uq_umds_pending 命中 = 同用户同模型同日期已有待生效预约
+                let duplicated = matches!(
+                    &e,
+                    sqlx::Error::Database(db) if db.code().as_deref() == Some("23505")
+                );
+                if duplicated {
+                    return Err(AppError::Conflict(format!(
+                        "模型 {} 在 {} 已有一条待生效预约，请先取消它",
+                        mid,
+                        effective_date.format("%Y-%m-%d")
+                    )));
+                }
+                return Err(e.into());
+            }
         }
-    };
+    }
+    let schedule_id = *ids
+        .first()
+        .ok_or_else(|| AppError::BadRequest("预约创建失败，请重试".to_string()))?;
 
     tx.commit().await?;
     tracing::info!(
-        "[{}] {} 提交折扣预约: 用户 {} 模型 {} -> {}（{} 起生效）",
+        "[{}] {} 提交折扣预约: 用户 {} 模型组 {} -> {}（{} 起生效）",
         TASK_NAME,
         claims.username,
         id,
-        mid,
+        mids.join("、"),
         request.discount,
         effective_date
     );
     Ok(Json(CreateScheduleResponse {
         id: schedule_id,
+        ids,
+        model_mids: mids,
         effective_date: effective_date.format("%Y-%m-%d").to_string(),
     }))
 }
@@ -460,6 +607,54 @@ mod tests {
         let map = parse_model_discounts(&Some(merged));
         assert_eq!(map.len(), 3);
         assert_eq!(map.get("303"), Some(&0.7));
+    }
+
+    fn group_row(source: &str, group: &str, sibling: &str) -> ModelGroupRow {
+        ModelGroupRow {
+            source_mid: source.to_string(),
+            group_key: group.to_string(),
+            sibling_mid: sibling.to_string(),
+        }
+    }
+
+    /// 防护本体：只填一个变体时必须补齐同组全部启用变体。去掉 `expand_discounts_by_model_group`
+    /// 的第二次遍历，本用例必须变红。
+    #[test]
+    fn expands_one_variant_to_every_active_sibling() {
+        let mut incoming = BTreeMap::new();
+        incoming.insert("310001".to_string(), 0.8);
+        let rows = vec![
+            group_row("310001", "seedance::7", "310001"),
+            group_row("310001", "seedance::7", "310002"),
+            group_row("310001", "seedance::7", "310003"),
+        ];
+        let out = expand_discounts_by_model_group(&incoming, &rows).unwrap();
+        assert_eq!(out.len(), 3);
+        assert_eq!(out.get("310002"), Some(&0.8));
+        assert_eq!(out.get("310003"), Some(&0.8));
+    }
+
+    #[test]
+    fn rejects_conflicting_values_within_one_model_group() {
+        let mut incoming = BTreeMap::new();
+        incoming.insert("310001".to_string(), 0.8);
+        incoming.insert("310002".to_string(), 0.7);
+        let rows = vec![
+            group_row("310001", "seedance::7", "310001"),
+            group_row("310001", "seedance::7", "310002"),
+            group_row("310002", "seedance::7", "310001"),
+            group_row("310002", "seedance::7", "310002"),
+        ];
+        let err = expand_discounts_by_model_group(&incoming, &rows).unwrap_err();
+        assert!(err.contains("不一致"));
+    }
+
+    #[test]
+    fn keeps_mids_without_model_rows() {
+        let mut incoming = BTreeMap::new();
+        incoming.insert("999".to_string(), 0.9);
+        let out = expand_discounts_by_model_group(&incoming, &[]).unwrap();
+        assert_eq!(out.get("999"), Some(&0.9));
     }
 
     #[test]

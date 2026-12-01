@@ -354,10 +354,18 @@ pub async fn update_user(
     // 用户模型单独折扣（空字符串视为清空，存 NULL）
     // 口径 v2：已有 mid 键的**值**不许被即时保存改写，只能走「模型折扣」页的预约生效；
     // 新增键（首次配置）与删键不受限。服务端必须拦，否则直接调接口即可绕过预约。
+    // 分组口径：提交按逻辑模型补齐同 model_id+type_id 的全部启用变体，避免 HA 分流命中漏配变体。
     if let Some(ref md) = request.model_discounts {
         // 空字符串 = 清空（存 NULL），与既有语义一致；先落成具名值再解析，避开临时值借用
-        let incoming_raw: Option<String> = if md.is_empty() { None } else { Some(md.clone()) };
-        let incoming = crate::api::user_discount_schedules::parse_model_discounts(&incoming_raw);
+        let request_raw: Option<String> = if md.is_empty() { None } else { Some(md.clone()) };
+        let parsed = crate::api::user_discount_schedules::parse_model_discounts(&request_raw);
+        let incoming =
+            crate::api::user_discount_schedules::normalize_model_discounts(&state, &parsed).await?;
+        let incoming_raw = if incoming.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(&incoming).unwrap_or_else(|_| "{}".to_string()))
+        };
         let existing = crate::api::user_discount_schedules::parse_model_discounts(&user.model_discounts);
         let changed: Vec<String> = existing
             .keys()
