@@ -471,23 +471,59 @@ fn narrow_list_filter_group_ids(body: &mut serde_json::Value, owned_groups: &Has
     fobj.insert("GroupIds".to_string(), serde_json::Value::Array(narrowed));
 }
 
-/// 过滤 Ark List 响应：仅保留 Id 属于 owned 的条目，并校正 TotalCount
-fn filter_ark_list_result(res: &mut serde_json::Value, owned: &HashSet<String>, owned_total: i64) {
+fn validate_ark_list_filter(action: &str, body: &serde_json::Value) -> AppResult<()> {
+    if matches!(action, "ListAssets" | "ListAssetGroups")
+        && body.get("Filter").and_then(|v| v.as_object()).is_none()
+    {
+        return Err(AppError::BadRequest(
+            "Filter is required for ListAssets and ListAssetGroups".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn ark_upstream_error(error: anyhow::Error) -> AppError {
+    if let Some(error) = error.downcast_ref::<crate::services::volcengine::VolcHttpError>() {
+        return AppError::UpstreamHttpError(error.status, error.body.clone(), None);
+    }
+    if let Some(error) =
+        error.downcast_ref::<crate::services::upstream_asset_client::UpstreamAssetHttpError>()
+    {
+        return AppError::UpstreamHttpError(error.status, error.body.clone(), None);
+    }
+    AppError::UpstreamError(error.to_string())
+}
+
+fn filter_ark_list_result(res: &mut serde_json::Value, owned: &HashSet<String>) {
     let Some(result) = res.get_mut("Result") else {
         return;
     };
     for key in ["Items", "Assets", "AssetGroups"] {
-        if let Some(arr) = result.get_mut(key).and_then(|v| v.as_array_mut()) {
-            arr.retain(|item| {
-                item.get("Id")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|id| owned.contains(id))
-            });
-            if let Some(obj) = result.as_object_mut() {
-                obj.insert("TotalCount".to_string(), serde_json::json!(owned_total));
-            }
-            return;
+        let Some((before, after)) = result
+            .get_mut(key)
+            .and_then(|v| v.as_array_mut())
+            .map(|arr| {
+                let before = arr.len() as i64;
+                arr.retain(|item| {
+                    item.get("Id")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|id| owned.contains(id))
+                });
+                (before, arr.len() as i64)
+            })
+        else {
+            continue;
+        };
+        let removed = before - after;
+        let total = result
+            .get("TotalCount")
+            .and_then(|v| v.as_i64())
+            .map(|total| (total - removed).max(0))
+            .unwrap_or(after);
+        if let Some(obj) = result.as_object_mut() {
+            obj.insert("TotalCount".to_string(), serde_json::json!(total));
         }
+        return;
     }
 }
 
@@ -807,6 +843,7 @@ pub async fn ark_asset_proxy(
                 action
             )));
         }
+        validate_ark_list_filter(&action, &body)?;
 
         // 3. 用户及插件等级权限检查
         let user: crate::models::User = sqlx::query_as(&state.db.format_query("SELECT u.*, ul.name as level_name, ul.id as level_id FROM users u LEFT JOIN user_levels ul ON u.user_group = ul.group_key WHERE u.id = ?"))
@@ -923,7 +960,6 @@ pub async fn ark_asset_proxy(
 
         // 5. 用户归属校验 + List 预过滤准备（admin 跳过隔离）
         let mut list_owned_ids: Option<HashSet<String>> = None;
-        let mut list_owned_total: i64 = 0;
         if user.role != "admin" {
             match action.as_str() {
                 "GetAsset" | "UpdateAsset" | "DeleteAsset" => {
@@ -973,7 +1009,6 @@ pub async fn ark_asset_proxy(
                     )
                     .await;
                     narrow_list_filter_group_ids(&mut body, &owned_groups);
-                    list_owned_total = owned_assets.len() as i64;
                     list_owned_ids = Some(owned_assets);
                 }
                 "ListAssetGroups" => {
@@ -992,7 +1027,6 @@ pub async fn ark_asset_proxy(
                             &volc_config.region,
                         ));
                     }
-                    list_owned_total = owned_groups.len() as i64;
                     list_owned_ids = Some(owned_groups);
                 }
                 _ => {}
@@ -1013,7 +1047,7 @@ pub async fn ark_asset_proxy(
             Ok(mut res) => {
                 // List：按本地归属过滤，防止共享 ProjectName 下泄露他人素材
                 if let Some(ref owned) = list_owned_ids {
-                    filter_ark_list_result(&mut res, owned, list_owned_total);
+                    filter_ark_list_result(&mut res, owned);
                 }
 
                 let res_bytes = serde_json::to_vec(&res).unwrap_or_default();
@@ -1095,7 +1129,7 @@ pub async fn ark_asset_proxy(
                     plugin_ns,
                     e
                 );
-                Err(AppError::UpstreamError(e.to_string()))
+                Err(ark_upstream_error(e))
             }
         }
     }
@@ -1139,6 +1173,7 @@ async fn ark_asset_upstream_passthrough(
         .cloned()
         .unwrap_or_else(|| "2024-01-01".to_string());
     let plugin_ns = uac::binding_ns(binding_id);
+    validate_ark_list_filter(&action, &body)?;
 
     // 2. 白名单检查（素材动作 + 透传专属动作；专属动作仅透传转发，商业签名分支不识别）
     if !ARK_ASSET_ACTIONS.contains(&action.as_str())
@@ -1239,7 +1274,6 @@ async fn ark_asset_upstream_passthrough(
 
     // 5. 用户归属校验 + List 预过滤准备（admin 跳过隔离）
     let mut list_owned_ids: Option<HashSet<String>> = None;
-    let mut list_owned_total: i64 = 0;
     if user.role != "admin" {
         match action.as_str() {
             "GetAsset" | "UpdateAsset" | "DeleteAsset" => {
@@ -1282,7 +1316,6 @@ async fn ark_asset_upstream_passthrough(
                 )
                 .await;
                 narrow_list_filter_group_ids(&mut body, &owned_groups);
-                list_owned_total = owned_assets.len() as i64;
                 list_owned_ids = Some(owned_assets);
             }
             "ListAssetGroups" => {
@@ -1297,7 +1330,6 @@ async fn ark_asset_upstream_passthrough(
                 if owned_groups.is_empty() {
                     return Ok(empty_ark_list_response(&action, &version, "cn-north-1"));
                 }
-                list_owned_total = owned_groups.len() as i64;
                 list_owned_ids = Some(owned_groups);
             }
             _ => {}
@@ -1350,7 +1382,7 @@ async fn ark_asset_upstream_passthrough(
                     binding_id,
                     e
                 );
-                return Err(AppError::UpstreamError(e.to_string()));
+                return Err(ark_upstream_error(e));
             }
         }
     } else {
@@ -1373,14 +1405,14 @@ async fn ark_asset_upstream_passthrough(
                     binding_id,
                     e
                 );
-                return Err(AppError::UpstreamError(e.to_string()));
+                return Err(ark_upstream_error(e));
             }
         }
     };
 
     // List：按本地归属过滤，防止泄露他人素材（与火山签名分支同策略）
     if let Some(ref owned) = list_owned_ids {
-        filter_ark_list_result(&mut res, owned, list_owned_total);
+        filter_ark_list_result(&mut res, owned);
     }
 
     let res_bytes = serde_json::to_vec(&res).unwrap_or_default();
@@ -1905,5 +1937,82 @@ mod ark_asset_namespace_tests {
             .execute(&admin)
             .await
             .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod ark_asset_contract_tests {
+    use super::{ark_upstream_error, filter_ark_list_result, validate_ark_list_filter};
+    use crate::error::AppError;
+    use serde_json::json;
+    use std::collections::HashSet;
+
+    #[test]
+    fn list_filter_is_required_before_group_ids_are_injected() {
+        for action in ["ListAssets", "ListAssetGroups"] {
+            assert!(matches!(
+                validate_ark_list_filter(action, &json!({"PageNumber": 1, "PageSize": 10})),
+                Err(AppError::BadRequest(_))
+            ));
+            assert!(matches!(
+                validate_ark_list_filter(action, &json!({"Filter": null})),
+                Err(AppError::BadRequest(_))
+            ));
+            assert!(validate_ark_list_filter(action, &json!({"Filter": {}})).is_ok());
+        }
+        assert!(validate_ark_list_filter("GetAsset", &json!({})).is_ok());
+    }
+
+    #[test]
+    fn list_total_count_excludes_other_users_resources() {
+        let owned = HashSet::from(["asset-a".to_string(), "asset-b".to_string()]);
+        let mut response = json!({
+            "Result": {
+                "Items": [{"Id": "asset-a"}, {"Id": "foreign"}],
+                "TotalCount": 7
+            }
+        });
+        filter_ark_list_result(&mut response, &owned);
+        assert_eq!(response["Result"]["Items"], json!([{"Id": "asset-a"}]));
+        assert_eq!(response["Result"]["TotalCount"], json!(6));
+    }
+
+    #[test]
+    fn list_total_count_stays_zero_when_upstream_filter_matches_nothing() {
+        let owned = HashSet::from(["asset-a".to_string()]);
+        let mut response = json!({"Result": {"Items": [], "TotalCount": 0}});
+        filter_ark_list_result(&mut response, &owned);
+        assert_eq!(response["Result"]["Items"], json!([]));
+        assert_eq!(response["Result"]["TotalCount"], json!(0));
+    }
+
+    #[test]
+    fn upstream_http_errors_keep_status_and_original_body() {
+        let body = r#"{"ResponseMetadata":{"Error":{"Code":"NotFound.asset_id"}}}"#;
+        let error = anyhow::Error::new(crate::services::volcengine::VolcHttpError {
+            status: 404,
+            body: body.to_string(),
+        });
+        match ark_upstream_error(error) {
+            AppError::UpstreamHttpError(status, actual, None) => {
+                assert_eq!(status, 404);
+                assert_eq!(actual, body);
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+
+        let error = anyhow::Error::new(
+            crate::services::upstream_asset_client::UpstreamAssetHttpError {
+                status: 429,
+                body: body.to_string(),
+            },
+        );
+        match ark_upstream_error(error) {
+            AppError::UpstreamHttpError(status, actual, None) => {
+                assert_eq!(status, 429);
+                assert_eq!(actual, body);
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
     }
 }

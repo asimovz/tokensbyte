@@ -15,6 +15,20 @@ use std::collections::HashMap;
 
 type HmacSha256 = Hmac<Sha256>;
 
+#[derive(Debug)]
+pub struct VolcHttpError {
+    pub status: u16,
+    pub body: String,
+}
+
+impl std::fmt::Display for VolcHttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Volcengine API error: {} - {}", self.status, self.body)
+    }
+}
+
+impl std::error::Error for VolcHttpError {}
+
 /// HMAC-SHA256 签名（公共工具函数，供火山引擎所有服务复用）
 pub fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
     let mut mac = HmacSha256::new_from_slice(key).expect("HMAC can take key of any size");
@@ -263,7 +277,10 @@ impl VolcClient {
         }
 
         if !status.is_success() {
-            return Err(anyhow!("Volcengine API error: {} - {}", status, text));
+            return Err(anyhow::Error::new(VolcHttpError {
+                status: status_code,
+                body: text,
+            }));
         }
 
         // 火山引擎 API 响应有两种结构：

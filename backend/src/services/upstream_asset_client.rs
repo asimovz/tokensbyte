@@ -22,6 +22,24 @@ pub const LOG_SOURCE: &str = "upstream_relay_convert";
 /// plugins.name
 pub const PLUGIN_NAME: &str = "upstream_asset_relay";
 
+#[derive(Debug)]
+pub struct UpstreamAssetHttpError {
+    pub status: u16,
+    pub body: String,
+}
+
+impl std::fmt::Display for UpstreamAssetHttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Upstream asset API error: {} - {}",
+            self.status, self.body
+        )
+    }
+}
+
+impl std::error::Error for UpstreamAssetHttpError {}
+
 /// 绑定隔离命名空间：`uar:{binding_id}`
 pub fn binding_ns(binding_id: i64) -> String {
     format!("uar:{}", binding_id)
@@ -222,7 +240,10 @@ pub async fn call_action_logged(
         status_code,
     );
     if !(200..300).contains(&status_code) {
-        return Err(anyhow!("上游素材接口错误: {} - {}", status_code, text));
+        return Err(anyhow::Error::new(UpstreamAssetHttpError {
+            status: status_code as u16,
+            body: text,
+        }));
     }
     serde_json::from_str(&text).map_err(|e| anyhow!("解析上游素材响应失败: {} - {}", e, text))
 }
@@ -264,7 +285,10 @@ pub async fn call_upstream_http(
         status_code,
     );
     if !(200..300).contains(&status_code) {
-        return Err(anyhow!("上游素材接口错误: {} - {}", status_code, text));
+        return Err(anyhow::Error::new(UpstreamAssetHttpError {
+            status: status_code as u16,
+            body: text,
+        }));
     }
     serde_json::from_str(&text).map_err(|e| anyhow!("解析上游素材响应失败: {} - {}", e, text))
 }
