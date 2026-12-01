@@ -565,6 +565,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/messages", post(crate::relay::chat::chat_completions))
         .route("/responses", post(crate::relay::chat::responses_create))
+        .route("/embeddings", post(crate::relay::generic::generic_relay))
         .route(
             "/images/generations",
             post(crate::relay::image::image_generations),
