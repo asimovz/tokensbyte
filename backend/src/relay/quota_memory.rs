@@ -342,6 +342,33 @@ impl MemoryQuotaGuard {
         self.apply_refund(token_id, &keys.day, amount);
     }
 
+    /// 事务开始前预热当日 slot：miss 时 hydrate（走 db.pool 借连接）。
+    /// 结算事务持有 api_tokens/users 行锁期间不得再借第二条连接（12-03 池耗尽根因），
+    /// 故水合挪到事务外。失败不阻断，事务内路径仍保留原有兜底链。
+    pub async fn warm_slot(
+        &self,
+        db: &Database,
+        token_id: i64,
+        timedisplay: &str,
+        limits: &QuotaLimits,
+    ) {
+        if token_id <= 0 {
+            return;
+        }
+        let keys = local_period_keys(timedisplay);
+        let key = Self::slot_key(token_id, &keys.day);
+        if self.slots.contains_key(&key) {
+            return;
+        }
+        if let Err(e) = self.hydrate_slot(db, token_id, &keys, limits).await {
+            tracing::warn!(
+                "[QuotaMemory] 预热 hydration 失败 令牌ID={}: {}（事务内将走兜底）",
+                token_id,
+                e
+            );
+        }
+    }
+
     fn saturating_sub(atom: &AtomicU64, sub: u64) {
         loop {
             let cur = atom.load(Ordering::Relaxed);
@@ -449,5 +476,16 @@ pub fn limits_from_token(token: &crate::models::ApiToken) -> QuotaLimits {
         monthly_quota_limit: token.monthly_quota_limit,
         quota_limit: token.quota_limit,
         quota_used: token.quota_used,
+    }
+}
+
+/// 无 ApiToken 行时的中性限额（hydrate 命中库内行时以库值为准，仅缺行回退用）
+pub fn neutral_limits() -> QuotaLimits {
+    QuotaLimits {
+        daily_quota_limit: -1.0,
+        weekly_quota_limit: -1.0,
+        monthly_quota_limit: -1.0,
+        quota_limit: -1.0,
+        quota_used: 0.0,
     }
 }
