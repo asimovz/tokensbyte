@@ -128,6 +128,47 @@ const CacheRateControl: React.FC<CacheRateControlProps> = ({ name, rateName, lab
   );
 };
 
+const CacheCreationTierControl: React.FC<{ isLight: boolean; currencySymbol: string }> = ({ isLight, currencySymbol }) => {
+  return (
+    <Form.Item noStyle dependencies={["enable_cache_creation_tiers"]}>
+      {({ getFieldValue: gfv }) => {
+        const enabled = gfv("enable_cache_creation_tiers");
+        return (
+          <div style={{ padding: '12px 16px', background: isLight ? 'rgba(0,0,0,0.02)' : 'rgba(255,255,255,0.02)', borderRadius: 8, marginBottom: 12 }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: enabled ? 12 : 0 }}>
+              <div>
+                <Text style={{ fontSize: 13 }}>显式缓存创建分档费率（5 分钟 / 1 小时）</Text>
+                <div>
+                  <Text type="secondary" style={{ fontSize: 12 }}>
+                    关闭时沿用 Claude 缓存创建费率；两者都未配置时创建量按输入价计费
+                  </Text>
+                </div>
+              </div>
+              <Form.Item name="enable_cache_creation_tiers" valuePropName="checked" style={{ margin: 0 }}>
+                <Switch size="small" />
+              </Form.Item>
+            </div>
+            {enabled && (
+              <Row gutter={16}>
+                <Col span={12}>
+                  <Form.Item name={["extended_config", "cache_creation_5m_rate"]} label={`5 分钟创建 (${currencySymbol}/1M)`} initialValue={0}>
+                    <InputNumber style={{ width: '100%' }} precision={6} min={0} addonAfter="/ 1M" />
+                  </Form.Item>
+                </Col>
+                <Col span={12}>
+                  <Form.Item name={["extended_config", "cache_creation_1h_rate"]} label={`1 小时创建 (${currencySymbol}/1M)`} initialValue={0}>
+                    <InputNumber style={{ width: '100%' }} precision={6} min={0} addonAfter="/ 1M" />
+                  </Form.Item>
+                </Col>
+              </Row>
+            )}
+          </div>
+        );
+      }}
+    </Form.Item>
+  );
+};
+
 const WebSearchRateControl: React.FC<{ isLight: boolean; currencySymbol: string }> = ({ isLight, currencySymbol }) => {
   return (
     <div style={{ marginTop: 16, paddingTop: 16, borderTop: `1px dashed ${isLight ? 'rgba(0,0,0,0.06)' : 'rgba(255,255,255,0.06)'}` }}>
@@ -439,7 +480,10 @@ const BillingRules: React.FC = () => {
         enable_time_multipliers: false,
         time_multipliers: [],
         web_search_rate: 0,
+        cache_creation_5m_rate: 0,
+        cache_creation_1h_rate: 0,
       },
+      enable_cache_creation_tiers: false,
       sd2_resolutions: [
         { resolution: '480p', enabled: false, with_video: 0, without_video: 0 },
         { resolution: '720p', enabled: false, with_video: 0, without_video: 0 },
@@ -604,7 +648,11 @@ const BillingRules: React.FC = () => {
         enable_time_multipliers: !!ext.enable_time_multipliers,
         time_multipliers: timeMultipliers,
         web_search_rate: ext.web_search_rate || 0,
+        cache_creation_5m_rate: ext.cache_creation_5m_rate || 0,
+        cache_creation_1h_rate: ext.cache_creation_1h_rate || 0,
       },
+      enable_cache_creation_tiers:
+        (ext.cache_creation_5m_rate || 0) > 0 || (ext.cache_creation_1h_rate || 0) > 0,
     });
     setIsModalVisible(true);
   };
@@ -822,6 +870,17 @@ const BillingRules: React.FC = () => {
       } else if (values.web_search_rate !== undefined) {
         extConfig.web_search_rate = values.web_search_rate;
       }
+      // 显式缓存创建分档：仅在开关开启且填了值时写入，关闭时不落 key 以回落到统一创建价
+      if (values.enable_cache_creation_tiers) {
+        const cc5 = Number(values.extended_config?.cache_creation_5m_rate) || 0;
+        const cc1 = Number(values.extended_config?.cache_creation_1h_rate) || 0;
+        if (cc5 > 0) {
+          extConfig.cache_creation_5m_rate = cc5;
+        }
+        if (cc1 > 0) {
+          extConfig.cache_creation_1h_rate = cc1;
+        }
+      }
 
       // 将时间段倍率配置序列化为 HH:mm 并写入 extConfig
       if (enableTimeMultipliers) {
@@ -867,6 +926,7 @@ const BillingRules: React.FC = () => {
       delete values.enable_cached_rate;
       delete values.enable_claude_cache_creation;
       delete values.enable_claude_cache_read;
+      delete values.enable_cache_creation_tiers;
 
       const payload = {
         prompt_rate: 0,
@@ -1402,6 +1462,7 @@ const BillingRules: React.FC = () => {
                             <CacheRateControl name="enable_cached_rate" rateName="cached_rate" label="缓存命中费率（OpenAI/Gemini 等通用缓存读取）" isLight={_isLight} />
                             <CacheRateControl name="enable_claude_cache_creation" rateName="claude_cache_creation_rate" label="Claude 缓存创建费率" isLight={_isLight} />
                             <CacheRateControl name="enable_claude_cache_read" rateName="claude_cache_read_rate" label="Claude 缓存读取费率" isLight={_isLight} />
+                            <CacheCreationTierControl isLight={_isLight} currencySymbol={currencySymbol} />
                             <WebSearchRateControl isLight={_isLight} currencySymbol={currencySymbol} />
                           </RuleContainer>
                         );

@@ -1500,15 +1500,36 @@ fn compute_cost_raw(
                 );
             }
             let cc = features.cache_creation.unwrap_or(0);
+            // 显式缓存创建分档：价 = extended_config 两键 → 统一创建价 → 并入输入价
+            let (cc5_rate, cc1_rate) = cache_creation_tier_rates(rule);
+            let has_cc_rate = cc5_rate > 0.0 || cc1_rate > 0.0;
+            let declared_ttl = features.cache_ttl_declared.as_deref();
+            let (cc5, cc1) = split_by_ttl(
+                cc,
+                usage.cache_creation_5m,
+                usage.cache_creation_1h,
+                declared_ttl,
+            );
+            // chat 写缓存：阶梯档位的 cache_write_rate 优先，其次本次新增的分档价
+            let use_cc_tier_for_write = !is_cache_write_rate_set && has_cc_rate;
+            let (w5, w1) = if cache_write_tokens > 0 && use_cc_tier_for_write {
+                split_by_ttl(
+                    cache_write_tokens,
+                    usage.cache_write_5m,
+                    usage.cache_write_1h,
+                    declared_ttl,
+                )
+            } else {
+                (0, 0)
+            };
 
             let (cost, detail_str) = if is_claude {
                 // Claude：创建/读取独立计价；OpenAI 包装含缓存时拆分，Anthropic 原生不拆
-                let effective_prompt = if is_openai_format && prompt_tokens >= cc + cached_tokens {
+                let mut effective_prompt = if is_openai_format && prompt_tokens >= cc + cached_tokens {
                     prompt_tokens - cc - cached_tokens
                 } else {
                     prompt_tokens
                 };
-                let cc_rate = rule.claude_cache_creation_rate;
                 let cr_rate = if rule.claude_cache_read_rate > 0.0 {
                     rule.claude_cache_read_rate
                 } else if is_cached_rate_set {
@@ -1516,11 +1537,15 @@ fn compute_cost_raw(
                 } else {
                     p_rate
                 };
-                let creation = if cc > 0 && cc_rate > 0.0 {
-                    cc as f64 * cc_rate
+                let creation = if cc > 0 && has_cc_rate {
+                    cc5 as f64 * cc5_rate + cc1 as f64 * cc1_rate
                 } else {
                     0.0
                 };
+                // 未配任何创建价：创建量并入输入价（原行为是整段不计费，属漏收）
+                if cc > 0 && !has_cc_rate {
+                    effective_prompt += cc;
+                }
                 let read = if cached_tokens > 0 {
                     cached_tokens as f64 * cr_rate
                 } else {
@@ -1531,18 +1556,64 @@ fn compute_cost_raw(
                     + creation
                     + read)
                     / 1_000_000.0;
-                let d = format!(
-                    "{} -> ({}P*{} + {}C*{} + {}创建@{} + {}读取@{})/1M",
-                    detail_desc,
-                    effective_prompt,
-                    p_rate,
-                    completion_tokens,
-                    c_rate,
-                    cc,
-                    cc_rate,
-                    cached_tokens,
-                    cr_rate
-                );
+                let d = if cc > 0 && !has_cc_rate {
+                    format!(
+                        "{} -> ({}P*{} + {}C*{} + {}读取@{})/1M [含{}创建·未配创建价·按输入价]",
+                        detail_desc,
+                        effective_prompt,
+                        p_rate,
+                        completion_tokens,
+                        c_rate,
+                        cached_tokens,
+                        cr_rate,
+                        cc
+                    )
+                } else if cc5 > 0 && cc1 > 0 {
+                    format!(
+                        "{} -> ({}P*{} + {}C*{} + {}创建@{}(5m) + {}创建@{}(1h) + {}读取@{})/1M",
+                        detail_desc,
+                        effective_prompt,
+                        p_rate,
+                        completion_tokens,
+                        c_rate,
+                        cc5,
+                        cc5_rate,
+                        cc1,
+                        cc1_rate,
+                        cached_tokens,
+                        cr_rate
+                    )
+                } else if cc1 > 0 {
+                    format!(
+                        "{} -> ({}P*{} + {}C*{} + {}创建@{}(1h) + {}读取@{})/1M",
+                        detail_desc,
+                        effective_prompt,
+                        p_rate,
+                        completion_tokens,
+                        c_rate,
+                        cc1,
+                        cc1_rate,
+                        cached_tokens,
+                        cr_rate
+                    )
+                } else {
+                    format!(
+                        "{} -> ({}P*{} + {}C*{} + {}创建@{} + {}读取@{})/1M",
+                        detail_desc,
+                        effective_prompt,
+                        p_rate,
+                        completion_tokens,
+                        c_rate,
+                        cc,
+                        if has_cc_rate {
+                            cc5_rate
+                        } else {
+                            rule.claude_cache_creation_rate
+                        },
+                        cached_tokens,
+                        cr_rate
+                    )
+                };
                 (cost_raw, d)
             } else {
                 let (effective_prompt, bill_cache, bill_write) = split_prompt_subsets(
@@ -1550,14 +1621,19 @@ fn compute_cost_raw(
                     cached_tokens,
                     cache_write_tokens,
                     is_cached_rate_set,
-                    is_cache_write_rate_set,
+                    is_cache_write_rate_set || use_cc_tier_for_write,
                     is_openai_format,
                 );
 
+                let write_cost = if is_cache_write_rate_set {
+                    bill_write as f64 * cache_write_r
+                } else {
+                    w5 as f64 * cc5_rate + w1 as f64 * cc1_rate
+                };
                 let cost_raw = (effective_prompt as f64 * p_rate
                     + completion_tokens as f64 * c_rate
                     + bill_cache as f64 * cached_r
-                    + bill_write as f64 * cache_write_r)
+                    + write_cost)
                     / 1_000_000.0;
 
                 let mut d = format!(
@@ -1568,7 +1644,18 @@ fn compute_cost_raw(
                     d.push_str(&format!(" + {:.0}读*{}", bill_cache, cached_r));
                 }
                 if bill_write > 0 {
-                    d.push_str(&format!(" + {:.0}写*{}", bill_write, cache_write_r));
+                    if w5 > 0 && w1 > 0 {
+                        d.push_str(&format!(
+                            " + {}写*{}(5m) + {}写*{}(1h)",
+                            w5, cc5_rate, w1, cc1_rate
+                        ));
+                    } else if w1 > 0 {
+                        d.push_str(&format!(" + {}写*{}(1h)", w1, cc1_rate));
+                    } else if is_cache_write_rate_set {
+                        d.push_str(&format!(" + {:.0}写*{}", bill_write, cache_write_r));
+                    } else {
+                        d.push_str(&format!(" + {:.0}写*{}", bill_write, cc5_rate));
+                    }
                 }
                 d.push_str(")/1M");
                 if cached_tokens > 0 && bill_cache == 0 {
@@ -1612,6 +1699,45 @@ fn split_prompt_subsets(
             bill_c,
             bill_w,
         )
+    }
+}
+
+/// 显式缓存创建分档费率（元/1M）：`extended_config.cache_creation_5m_rate` / `_1h_rate`，
+/// 单档缺省回落到统一创建价 `claude_cache_creation_rate`（现网 8 条规则走这条，行为不变）
+fn cache_creation_tier_rates(rule: &crate::models::BillingRule) -> (f64, f64) {
+    let mut r5 = 0.0;
+    let mut r1 = 0.0;
+    if let Ok(ext) = serde_json::from_str::<serde_json::Value>(&rule.extended_config) {
+        r5 = ext
+            .get("cache_creation_5m_rate")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        r1 = ext
+            .get("cache_creation_1h_rate")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+    }
+    if r5 <= 0.0 {
+        r5 = rule.claude_cache_creation_rate;
+    }
+    if r1 <= 0.0 {
+        r1 = rule.claude_cache_creation_rate;
+    }
+    (r5.max(0.0), r1.max(0.0))
+}
+
+/// 创建量分档：上游给了 TTL 明细按明细；只有合并值时按请求声明的 ttl 定档，缺省 5m
+fn split_by_ttl(total: i32, detail_5m: i32, detail_1h: i32, ttl: Option<&str>) -> (i32, i32) {
+    if total <= 0 {
+        return (0, 0);
+    }
+    if detail_5m + detail_1h >= total {
+        return (detail_5m.min(total), detail_1h.min(total));
+    }
+    if ttl == Some("1h") {
+        (0, total)
+    } else {
+        (total, 0)
     }
 }
 
@@ -1983,6 +2109,345 @@ mod billing_io_tests {
     }
 }
 
+
+#[cfg(test)]
+mod cache_creation_tier_tests {
+    use crate::models::BillingRule;
+    use crate::relay::usage_extractor::{
+        extract_request_features, parse_usage, ExtractedFeatures, UsageTokens,
+    };
+    use serde_json::json;
+
+    /// qwen4-max 规则 87 的真实费率：入 10 / 出 30 / 命中 0.5
+    fn rule(ext: serde_json::Value, unified: f64) -> BillingRule {
+        serde_json::from_value(json!({
+            "id": 87, "name": "qwen4-max计费", "billing_type": "tokens",
+            "prompt_rate": 10.0, "completion_rate": 30.0, "cached_rate": 0.5,
+            "claude_cache_creation_rate": unified, "claude_cache_read_rate": 0.0,
+            "fixed_rate": 0.0, "duration_rate": 0.0, "billing_rule": "standard",
+            "pricing_tiers": "[]", "extended_config": ext.to_string(),
+            "is_active": 1, "is_system": 0, "pid": "p87", "pricing_type": "custom",
+            "sort_order": 0, "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+            "applied_multiplier": 1.0,
+        }))
+        .expect("构造 BillingRule 失败")
+    }
+
+    fn tier_ext() -> serde_json::Value {
+        json!({ "cache_creation_5m_rate": 12.5, "cache_creation_1h_rate": 20.0 })
+    }
+
+    fn calc(r: &BillingRule, u: &UsageTokens, f: &ExtractedFeatures) -> (f64, String) {
+        super::compute_cost_raw(None, Some(r), u, 1.0, f)
+    }
+
+    fn close(got: f64, want: f64) {
+        assert!((got - want).abs() < 1e-9, "cost={} want={}", got, want);
+    }
+
+    /// 形状 A：上游给原生嵌套 TTL 明细 ⇒ 两档各按各价
+    #[test]
+    fn nested_ttl_detail_splits_two_tiers() {
+        let r = rule(tier_ext(), 0.0);
+        let u = UsageTokens {
+            prompt: 13,
+            completion: 657,
+            cache_creation: 2039,
+            cache_creation_5m: 1039,
+            cache_creation_1h: 1000,
+            ..Default::default()
+        };
+        let f = ExtractedFeatures {
+            cache_creation: Some(2039),
+            cache_creation_5m: Some(1039),
+            cache_creation_1h: Some(1000),
+            ..Default::default()
+        };
+        let (c, d) = calc(&r, &u, &f);
+        close(c, (13.0 * 10.0 + 657.0 * 30.0 + 1039.0 * 12.5 + 1000.0 * 20.0) / 1e6);
+        assert!(
+            d.contains("1039创建@12.5(5m)") && d.contains("1000创建@20(1h)"),
+            "detail = {}",
+            d
+        );
+    }
+
+    /// 第 2 档：上游只回合并值，请求声明 ttl=1h ⇒ 全按 20
+    #[test]
+    fn merged_value_uses_request_ttl_1h() {
+        let r = rule(tier_ext(), 0.0);
+        let u = UsageTokens {
+            prompt: 13,
+            completion: 657,
+            cache_creation: 1039,
+            ..Default::default()
+        };
+        let f = ExtractedFeatures {
+            cache_creation: Some(1039),
+            cache_ttl_declared: Some("1h".into()),
+            ..Default::default()
+        };
+        let (c, d) = calc(&r, &u, &f);
+        close(c, (13.0 * 10.0 + 657.0 * 30.0 + 1039.0 * 20.0) / 1e6);
+        assert!(d.contains("1039创建@20(1h)"), "detail = {}", d);
+    }
+
+    /// 第 3 档：合并值且请求没声明 ⇒ 缺省 5m（已拍口径：按 12.5）
+    #[test]
+    fn merged_value_without_marker_defaults_to_5m() {
+        let r = rule(tier_ext(), 0.0);
+        let u = UsageTokens {
+            prompt: 13,
+            completion: 657,
+            cache_creation: 1039,
+            ..Default::default()
+        };
+        let f = ExtractedFeatures {
+            cache_creation: Some(1039),
+            ..Default::default()
+        };
+        let (c, d) = calc(&r, &u, &f);
+        close(c, (13.0 * 10.0 + 657.0 * 30.0 + 1039.0 * 12.5) / 1e6);
+        assert!(d.contains("1039创建@12.5"), "detail = {}", d);
+    }
+
+    /// 现网 8 条统一创建价：未配分档时金额与文案逐字不变
+    #[test]
+    fn unified_rate_keeps_legacy_amount_and_text() {
+        let r = rule(json!({}), 33.9);
+        let u = UsageTokens {
+            prompt: 2,
+            completion: 616,
+            cached: 58342,
+            cache_creation: 352,
+            ..Default::default()
+        };
+        let f = ExtractedFeatures {
+            cache_creation: Some(352),
+            ..Default::default()
+        };
+        let (c, d) = calc(&r, &u, &f);
+        close(
+            c,
+            (2.0 * 10.0 + 616.0 * 30.0 + 352.0 * 33.9 + 58342.0 * 0.5) / 1e6,
+        );
+        assert!(d.contains("352创建@33.9"), "detail = {}", d);
+        assert!(!d.contains("(5m)"), "detail = {}", d);
+        assert!(!d.contains("未配创建价"), "detail = {}", d);
+    }
+
+    /// 分档与统一价同时存在：分档生效
+    #[test]
+    fn tier_rate_wins_over_unified() {
+        let r = rule(tier_ext(), 33.9);
+        let u = UsageTokens {
+            prompt: 13,
+            completion: 657,
+            cache_creation: 1039,
+            ..Default::default()
+        };
+        let f = ExtractedFeatures {
+            cache_creation: Some(1039),
+            ..Default::default()
+        };
+        let (c, _) = calc(&r, &u, &f);
+        close(c, (13.0 * 10.0 + 657.0 * 30.0 + 1039.0 * 12.5) / 1e6);
+    }
+
+    /// 回落链末档：创建量并入输入价并打标记（原来整段不计费）
+    #[test]
+    fn no_creation_rate_folds_into_input_price() {
+        let r = rule(json!({}), 0.0);
+        let u = UsageTokens {
+            prompt: 13,
+            completion: 657,
+            cache_creation: 1039,
+            ..Default::default()
+        };
+        let f = ExtractedFeatures {
+            cache_creation: Some(1039),
+            ..Default::default()
+        };
+        let (c, d) = calc(&r, &u, &f);
+        close(c, (1052.0 * 10.0 + 657.0 * 30.0) / 1e6);
+        assert!(
+            d.contains("[含1039创建·未配创建价·按输入价]"),
+            "detail = {}",
+            d
+        );
+        assert!(!d.contains("创建@"), "detail = {}", d);
+    }
+
+    /// 护栏：请求声明了 ttl 但 usage 创建量为 0 ⇒ 与不带标记的请求逐分相同、文案相同
+    #[test]
+    fn marker_without_creation_tokens_charges_nothing_extra() {
+        let r = rule(tier_ext(), 0.0);
+        let u = UsageTokens {
+            prompt: 1000,
+            completion: 100,
+            cached: 1000,
+            total: 1100,
+            has_total_tokens: true,
+            ..Default::default()
+        };
+        let plain = ExtractedFeatures::default();
+        let declared = ExtractedFeatures {
+            cache_ttl_declared: Some("1h".into()),
+            ..Default::default()
+        };
+        let (c1, d1) = calc(&r, &u, &plain);
+        let (c2, d2) = calc(&r, &u, &declared);
+        assert_eq!(c1, c2, "cost 被请求标记改变了");
+        assert_eq!(d1, d2, "detail 被请求标记改变了");
+    }
+
+    /// chat 路径：配了分档价才把写量从 prompt 拆出来按 12.5 收
+    #[test]
+    fn chat_write_priced_by_tier_when_configured() {
+        let r = rule(tier_ext(), 0.0);
+        let u = UsageTokens {
+            prompt: 1052,
+            completion: 256,
+            total: 1308,
+            has_total_tokens: true,
+            cache_write: 1039,
+            ..Default::default()
+        };
+        let (c, d) = calc(&r, &u, &ExtractedFeatures::default());
+        close(c, ((1052.0 - 1039.0) * 10.0 + 256.0 * 30.0 + 1039.0 * 12.5) / 1e6);
+        assert!(d.contains("1039写*12.5"), "detail = {}", d);
+    }
+
+    /// chat 路径未配创建价：维持现状（写量留在输入价）
+    #[test]
+    fn chat_write_keeps_input_price_when_unconfigured() {
+        let r = rule(json!({}), 0.0);
+        let u = UsageTokens {
+            prompt: 1052,
+            completion: 256,
+            total: 1308,
+            has_total_tokens: true,
+            cache_write: 1039,
+            ..Default::default()
+        };
+        let (c, d) = calc(&r, &u, &ExtractedFeatures::default());
+        close(c, (1052.0 * 10.0 + 256.0 * 30.0) / 1e6);
+        assert!(d.contains("[含1039写·按输入价]"), "detail = {}", d);
+    }
+
+    /// 形状 D：chat 的 cache_creation 明细按 TTL 拆两档计价
+    #[test]
+    fn chat_write_detail_splits_by_ttl() {
+        let r = rule(tier_ext(), 0.0);
+        let u = parse_usage(
+            r#"{"usage":{"prompt_tokens":1052,"completion_tokens":256,"total_tokens":1308,
+                 "prompt_tokens_details":{"cache_write_tokens":1039,
+                 "cache_creation":{"ephemeral_5m_input_tokens":39,"ephemeral_1h_input_tokens":1000}}}}"#,
+        );
+        assert_eq!(u.cache_write_5m, 39);
+        assert_eq!(u.cache_write_1h, 1000);
+        let (c, d) = calc(&r, &u, &ExtractedFeatures::default());
+        close(
+            c,
+            ((1052.0 - 1039.0) * 10.0 + 256.0 * 30.0 + 39.0 * 12.5 + 1000.0 * 20.0) / 1e6,
+        );
+        assert!(
+            d.contains("39写*12.5(5m)") && d.contains("1000写*20(1h)"),
+            "detail = {}",
+            d
+        );
+    }
+
+    /// 阶梯已配 cache_write_rate 时优先于新增分档价
+    #[test]
+    fn tiered_write_rate_beats_extended_tiers() {
+        let mut r = rule(tier_ext(), 0.0);
+        r.billing_rule = "tiered".to_string();
+        r.pricing_tiers =
+            r#"[{"max_prompt_tokens":1024,"prompt_rate":10.0,"completion_rate":30.0,"cached_rate":0.0,"cache_write_rate":8.0,"enabled":true}]"#
+                .to_string();
+        let u = UsageTokens {
+            prompt: 1052,
+            completion: 256,
+            total: 1308,
+            has_total_tokens: true,
+            cache_write: 1039,
+            ..Default::default()
+        };
+        let (c, d) = calc(&r, &u, &ExtractedFeatures::default());
+        close(c, ((1052.0 - 1039.0) * 10.0 + 256.0 * 30.0 + 1039.0 * 8.0) / 1e6);
+        assert!(d.contains("1039写*8"), "detail = {}", d);
+    }
+
+    /// 请求侧 cache_control 解析：混用取低档 5m、只有 1h 记 1h、无标记 None
+    #[test]
+    fn request_marker_ttl_parsed() {
+        let mixed = json!({
+            "system": [{"type": "text", "text": "s", "cache_control": {"type": "ephemeral"}}],
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "m", "cache_control": {"type": "ephemeral", "ttl": "1h"}}
+            ]}]
+        });
+        assert_eq!(
+            extract_request_features(&mixed).cache_ttl_declared.as_deref(),
+            Some("5m")
+        );
+        let only_1h = json!({"messages": [{"role": "user", "content": [
+            {"type": "text", "text": "m", "cache_control": {"type": "ephemeral", "ttl": "1h"}}
+        ]}]});
+        assert_eq!(
+            extract_request_features(&only_1h).cache_ttl_declared.as_deref(),
+            Some("1h")
+        );
+        let none = json!({"messages": [{"role": "user", "content": "hi"}]});
+        assert_eq!(extract_request_features(&none).cache_ttl_declared, None);
+    }
+
+    /// 响应体 merge 不得把请求侧声明的 ttl 冲掉
+    #[test]
+    fn merge_keeps_request_ttl() {
+        let mut f = extract_request_features(&json!({"messages": [{"role": "user", "content": [
+            {"type": "text", "text": "m", "cache_control": {"type": "ephemeral", "ttl": "1h"}}
+        ]}]}));
+        // 上游回显请求体时也带 cache_control（另一档）：请求侧声明必须保留，不被响应侧冲掉
+        f.merge(extract_request_features(&json!({"messages": [{"role": "user", "content": [
+            {"type": "text", "text": "echo", "cache_control": {"type": "ephemeral", "ttl": "5m"}}
+        ]}]})));
+        assert_eq!(f.cache_ttl_declared.as_deref(), Some("1h"));
+    }
+
+    /// 形状 A/B 的 usage 拆分（含扁平 APImart 命名）
+    #[test]
+    fn usage_shapes_split() {
+        let nested = parse_usage(
+            r#"{"usage":{"input_tokens":10,"cache_creation":{"ephemeral_5m_input_tokens":100,"ephemeral_1h_input_tokens":40}}}"#,
+        );
+        assert_eq!(
+            (
+                nested.cache_creation_5m,
+                nested.cache_creation_1h,
+                nested.cache_creation
+            ),
+            (100, 40, 140)
+        );
+        let flat = parse_usage(
+            r#"{"usage":{"input_tokens":10,"claude_cache_creation_5_m_tokens":60,"claude_cache_creation_1_h_tokens":40}}"#,
+        );
+        assert_eq!(
+            (flat.cache_creation_5m, flat.cache_creation_1h, flat.cache_creation),
+            (60, 40, 100)
+        );
+        let merged = parse_usage(r#"{"usage":{"input_tokens":10,"cache_creation_input_tokens":352}}"#);
+        assert_eq!(
+            (
+                merged.cache_creation_5m,
+                merged.cache_creation_1h,
+                merged.cache_creation
+            ),
+            (0, 0, 352)
+        );
+    }
+}
 
 #[cfg(test)]
 mod billing_prod_replay_tests {

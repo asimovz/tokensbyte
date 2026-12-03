@@ -47,6 +47,12 @@ pub struct ExtractedFeatures {
     pub time_multiplier: Option<f64>,
     /// 输入/参考视频总时长（秒），取自上游 usage，仅 video_seconds_io 消费
     pub video_ref_seconds: Option<f64>,
+    /// 显式缓存创建 5m 档 Token 数（上游给了 TTL 明细时才有值）
+    pub cache_creation_5m: Option<i32>,
+    /// 显式缓存创建 1h 档 Token 数
+    pub cache_creation_1h: Option<i32>,
+    /// 请求体 `cache_control.ttl` 声明的档位（"5m"/"1h"）；混用多档按 5m
+    pub cache_ttl_declared: Option<String>,
 }
 
 /// content[].type 是否包含指定关键字
@@ -149,6 +155,67 @@ fn json_i32(v: &Value) -> i32 {
 #[inline]
 fn json_field_i32(obj: &Value, key: &str) -> i32 {
     obj.get(key).map(json_i32).unwrap_or(0)
+}
+
+/// 两层嵌套取整（如 usage.cache_creation.ephemeral_5m_input_tokens）
+#[inline]
+fn nested_json_field_i32(obj: &Value, parent: &str, key: &str) -> i32 {
+    obj.get(parent)
+        .and_then(|p| p.get(key))
+        .map(json_i32)
+        .unwrap_or(0)
+}
+
+/// 请求体里单个节点的 cache_control.ttl 是否为 1h（缺 ttl 按官方默认 5m）
+#[inline]
+fn marker_is_one_hour(item: &Value) -> bool {
+    item.get("cache_control")
+        .and_then(|cc| cc.get("ttl"))
+        .and_then(|v| v.as_str())
+        == Some("1h")
+}
+
+/// 有 cache_control 节点即记账；ttl=1h 记入 1h，其余（含只写 type=ephemeral）记入 5m
+fn note_cache_markers(arr: &[Value], has_5m: &mut bool, has_1h: &mut bool) {
+    for item in arr {
+        if item.get("cache_control").is_some() {
+            if marker_is_one_hour(item) {
+                *has_1h = true;
+            } else {
+                *has_5m = true;
+            }
+        }
+    }
+}
+
+/// 从请求体解析客户声明的显式缓存档位：仅 1h → "1h"；出现 5m（含与 1h 混用）→ "5m"；无标记 → None
+fn scan_cache_ttl(body: &Value) -> Option<String> {
+    let mut has_5m = false;
+    let mut has_1h = false;
+    // Anthropic：system[] / tools[] 的标记挂在数组元素本体上
+    for key in ["system", "tools"] {
+        if let Some(arr) = body.get(key).and_then(|v| v.as_array()) {
+            note_cache_markers(arr, &mut has_5m, &mut has_1h);
+        }
+    }
+    // messages[].content[] 与顶层 content[]：标记挂在内容块上；部分上游也允许挂在消息本体
+    for holder in ["messages", "content"] {
+        if let Some(arr) = body.get(holder).and_then(|v| v.as_array()) {
+            for item in arr {
+                note_cache_markers(std::slice::from_ref(item), &mut has_5m, &mut has_1h);
+                if let Some(parts) = item.get("content").and_then(|c| c.as_array()) {
+                    note_cache_markers(parts, &mut has_5m, &mut has_1h);
+                }
+            }
+        }
+    }
+    if has_5m {
+        Some("5m".to_string())
+    } else if has_1h {
+        Some("1h".to_string())
+    } else {
+        None
+    }
 }
 
 /// on/off：true→on，false→off
@@ -545,6 +612,9 @@ pub fn extract_request_features(body: &Value) -> ExtractedFeatures {
         web_search: None,
         time_multiplier: None,
         video_ref_seconds,
+        cache_creation_5m: None,
+        cache_creation_1h: None,
+        cache_ttl_declared: scan_cache_ttl(body),
     }
 }
 
@@ -566,6 +636,10 @@ impl ExtractedFeatures {
         // 峰谷快照：已锁定的值不被后续 merge 冲掉
         set_opt_if_none(&mut self.time_multiplier, other.time_multiplier);
         overwrite_if_some(&mut self.video_ref_seconds, other.video_ref_seconds);
+        // 请求侧声明的 ttl 与 usage 侧的 TTL 明细：先有者保留，后续 merge 不冲空
+        set_opt_if_none(&mut self.cache_ttl_declared, other.cache_ttl_declared);
+        set_opt_if_none(&mut self.cache_creation_5m, other.cache_creation_5m);
+        set_opt_if_none(&mut self.cache_creation_1h, other.cache_creation_1h);
     }
 
     /// 轮询结算：叠加终态响应特征，并应用厂商覆盖（顺序与历史一致，不可打乱）
@@ -834,6 +908,14 @@ pub struct UsageTokens {
     pub cache_write: i32,
     /// Claude 缓存创建 Token 数量（5m+1h 合并，不属于 prompt 子集）
     pub cache_creation: i32,
+    /// 缓存创建 5m 档（上游给 TTL 明细时才有值，用于分档计价）
+    pub cache_creation_5m: i32,
+    /// 缓存创建 1h 档
+    pub cache_creation_1h: i32,
+    /// Chat 写缓存 5m 档（prompt/input_tokens_details.cache_creation.ephemeral_5m_input_tokens）
+    pub cache_write_5m: i32,
+    /// Chat 写缓存 1h 档
+    pub cache_write_1h: i32,
     /// 音频输入 Token 数量（属于 prompt 的子集，用于豆包聊天分离计价）
     pub audio_tokens: i32,
     /// 音频缓存命中 Token 数量（属于 cached 的子集）
@@ -877,6 +959,12 @@ pub fn enrich_features_from_usage(features: &mut ExtractedFeatures, usage: &Usag
     if usage.cache_creation > 0 {
         features.cache_creation = Some(usage.cache_creation);
     }
+    if usage.cache_creation_5m > 0 {
+        features.cache_creation_5m = Some(usage.cache_creation_5m);
+    }
+    if usage.cache_creation_1h > 0 {
+        features.cache_creation_1h = Some(usage.cache_creation_1h);
+    }
     if usage.web_search > 0 {
         features.web_search = Some(usage.web_search);
     }
@@ -910,15 +998,40 @@ fn apply_usage_max(u: &mut UsageTokens, usage: &Value) {
         &mut u.audio_cached_tokens,
         max_usage_detail_i32(usage, "audio_cached_tokens"),
     );
-    // Claude 缓存创建（APImart: 5m+1h 合并，兜底: Claude 原生 cache_creation_input_tokens）
-    let cc_5m = json_field_i32(usage, "claude_cache_creation_5_m_tokens");
-    let cc_1h = json_field_i32(usage, "claude_cache_creation_1_h_tokens");
+    // Claude 缓存创建：先取 TTL 明细（原生嵌套 > APImart 扁平命名），无明细则用合并值
+    let mut cc_5m = nested_json_field_i32(usage, "cache_creation", "ephemeral_5m_input_tokens");
+    let mut cc_1h = nested_json_field_i32(usage, "cache_creation", "ephemeral_1h_input_tokens");
+    if cc_5m + cc_1h == 0 {
+        cc_5m = json_field_i32(usage, "claude_cache_creation_5_m_tokens");
+        cc_1h = json_field_i32(usage, "claude_cache_creation_1_h_tokens");
+    }
     let cc = if cc_5m + cc_1h > 0 {
         cc_5m + cc_1h
     } else {
         json_field_i32(usage, "cache_creation_input_tokens")
     };
     assign_max(&mut u.cache_creation, cc);
+    if cc_5m > 0 {
+        assign_max(&mut u.cache_creation_5m, cc_5m);
+    }
+    if cc_1h > 0 {
+        assign_max(&mut u.cache_creation_1h, cc_1h);
+    }
+    // Chat 写缓存分档（OpenAI 形状）：prompt_tokens_details / input_tokens_details 双路径
+    let mut w5 = 0;
+    let mut w1 = 0;
+    for det in ["prompt_tokens_details", "input_tokens_details"] {
+        if let Some(cc_node) = usage.get(det).and_then(|d| d.get("cache_creation")) {
+            w5 = w5.max(json_field_i32(cc_node, "ephemeral_5m_input_tokens"));
+            w1 = w1.max(json_field_i32(cc_node, "ephemeral_1h_input_tokens"));
+        }
+    }
+    if w5 > 0 {
+        assign_max(&mut u.cache_write_5m, w5);
+    }
+    if w1 > 0 {
+        assign_max(&mut u.cache_write_1h, w1);
+    }
     // 根级缓存命中兜底：Claude cache_read_input_tokens / DeepSeek prompt_cache_hit_tokens
     if u.cached == 0 {
         u.cached = json_field_i32(usage, "cache_read_input_tokens")
