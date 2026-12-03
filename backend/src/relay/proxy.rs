@@ -1237,6 +1237,29 @@ pub async fn record_and_bill_inner(p: BillRecord<'_>) {
         }
     }
 
+    let (settled_cost, apply_balance) = crate::money::settlement_delta(cost, pre_deducted);
+    // 时区解析与额度 slot 预热放在事务开始前：二者需向连接池借第二条连接，
+    // 不能发生在结算事务持有行锁期间（12-03 池耗尽根因）
+    let tz_pair = if settled_cost > 0.0 || pre_deducted > 0.0 {
+        let site_tz = crate::relay::relay_settings::get_cached_site_timezone(&state.db).await;
+        let tz = crate::api::date_helper::resolve_user_timedisplay_name(
+            &state.db,
+            &token.user_id,
+            &site_tz,
+        )
+        .await;
+        if settled_cost > 0.0 {
+            let limits = super::quota_memory::limits_from_token(token);
+            state
+                .quota_memory
+                .warm_slot(&state.db, token.id, &tz, &limits)
+                .await;
+        }
+        Some((site_tz, tz))
+    } else {
+        None
+    };
+
     let res: Result<(), sqlx::Error> = async {
         let mut tx = state.db.pool.begin().await?;
         // 从响应体自动提取异步任务 ID（复用 response_formatter::extract_async_task_id 统一逻辑）
@@ -1250,31 +1273,14 @@ pub async fn record_and_bill_inner(p: BillRecord<'_>) {
         // 异步任务预扣冻结判定：任务 ID 非空且计费详情中包含“冻结”
         let is_freeze = !task_id.is_empty() && billing_detail.as_deref().map_or(false, |d| d.contains("冻结"));
 
-        // 始终更新令牌最后使用时间
-        sqlx::query(&state.db.format_query(
-            "UPDATE api_tokens SET last_used_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?"
-        ))
-        .bind(token.id)
-        .execute(&mut *tx)
-        .await?;
-
-        let (settled_cost, apply_balance) = crate::money::settlement_delta(cost, pre_deducted);
-        if settled_cost > 0.0 || pre_deducted > 0.0 {
-            let site_tz = crate::relay::relay_settings::get_cached_site_timezone(&state.db).await;
-            let tz = crate::api::date_helper::resolve_user_timedisplay_name(
-                &state.db,
-                &token.user_id,
-                &site_tz,
-            )
-            .await;
-
+        if let Some((site_tz, tz)) = &tz_pair {
             if settled_cost > 0.0 {
                 let _added = super::token_quota::consume_async_or_sync(
                     state,
                     &mut tx,
                     token,
                     settled_cost,
-                    &tz,
+                    tz,
                 )
                 .await?;
             }
@@ -1449,6 +1455,22 @@ pub async fn record_and_bill_inner(p: BillRecord<'_>) {
         Ok(())
     }
     .await;
+    // last_used_at 已移出结算事务：commit 后独立短语句，失败仅告警、不影响计费落库
+    if res.is_ok() {
+        if let Err(e) = sqlx::query(&state.db.format_query(
+            "UPDATE api_tokens SET last_used_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?"
+        ))
+        .bind(token.id)
+        .execute(&state.db.pool)
+        .await
+        {
+            tracing::warn!(
+                "[RelayUsage] 更新令牌 last_used_at 失败 令牌ID={}: {:?}",
+                token.id,
+                e
+            );
+        }
+    }
     if let Err(e) = res {
         tracing::error!("[RelayUsage] 记录使用日志失败: {:?}", e);
         // 结算事务失败：若已预扣且日志仍为处理中，立即 CAS 退款（不必等孤儿任务）

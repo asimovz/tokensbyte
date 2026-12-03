@@ -1674,10 +1674,29 @@ pub(super) async fn execute_settlement_tx(
     billing_features: Option<&str>,
     response_content: &str,
 ) {
+    let (settled_cost, apply_balance) = crate::money::settlement_delta(cost, pre_deduction);
+    // 时区解析与 slot 预热放在事务开始前：不得在持行锁的事务内借池第二条连接（12-03 池耗尽根因）
+    let tz_pair = if apply_balance != 0.0 {
+        let site_tz = crate::relay::relay_settings::get_cached_site_timezone(&state.db).await;
+        let user_td = if let Some(tid) = token_id {
+            let td = crate::api::date_helper::resolve_user_timedisplay_name(
+                &state.db, user_id, &site_tz,
+            )
+            .await;
+            state
+                .quota_memory
+                .warm_slot(&state.db, tid, &td, &super::quota_memory::neutral_limits())
+                .await;
+            Some(td)
+        } else {
+            None
+        };
+        Some((site_tz, user_td))
+    } else {
+        None
+    };
     match state.db.pool.begin().await {
         Ok(mut tx) => {
-            let (settled_cost, apply_balance) = crate::money::settlement_delta(cost, pre_deduction);
-
             // 原子 CAS：仅当 billing_detail 含"冻结"（首次结算）或"退回"（退款后重新结算）时才更新，
             // 且排除用户已取消(499)的记录，防止取消后轮询到 succeeded 覆盖状态码
             // 同时将 status_code 恢复为 200（退款后重新成功场景需要从 400 恢复）
@@ -1755,23 +1774,12 @@ pub(super) async fn execute_settlement_tx(
                     .await?;
                 }
 
-                if apply_balance != 0.0 {
+                if let Some((site_tz, user_td)) = &tz_pair {
                     // 渠道/预设：站点时区；令牌：所属用户 timedisplay（与 proxy/中间件一致）
-                    let site_tz = crate::relay::relay_settings::get_cached_site_timezone(&state.db).await;
-                    if let Some(tid) = token_id {
-                        let user_td = crate::api::date_helper::resolve_user_timedisplay_name(
-                            &state.db, user_id, &site_tz,
-                        )
-                        .await;
+                    if let (Some(tid), Some(user_td)) = (token_id, user_td) {
                         crate::relay::token_quota::apply_delta_with_memory(
-                            state, &mut tx, tid, apply_balance, &user_td,
+                            state, &mut tx, tid, apply_balance, user_td,
                         )
-                        .await?;
-                        sqlx::query(&state.db.format_query(
-                            "UPDATE api_tokens SET last_used_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?"
-                        ))
-                        .bind(tid)
-                        .execute(&mut *tx)
                         .await?;
                     }
                     if let Some(cid) = channel_id {
@@ -1827,6 +1835,24 @@ pub(super) async fn execute_settlement_tx(
                         settled_cost,
                         apply_balance
                     );
+                    // last_used_at 已移出结算事务：commit 后独立短语句，失败仅告警不影响计费
+                    if apply_balance != 0.0 {
+                        if let Some(tid) = token_id {
+                            if let Err(e) = sqlx::query(&state.db.format_query(
+                                "UPDATE api_tokens SET last_used_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?"
+                            ))
+                            .bind(tid)
+                            .execute(&state.db.pool)
+                            .await
+                            {
+                                tracing::warn!(
+                                    "[Settlement] 更新令牌 last_used_at 失败 令牌ID={}: {:?}",
+                                    tid,
+                                    e
+                                );
+                            }
+                        }
+                    }
                     // 异步任务结算成功：补记实时 TPM（该路径不经 record_and_bill_inner）
                     if let Some(tid) = token_id {
                         let live_total = (prompt_tokens.max(0) as u64)
@@ -1856,6 +1882,25 @@ pub(crate) async fn execute_refund_tx(
     detail: &str,
     status_code: u16,
 ) {
+    // 时区解析与 slot 预热挪出事务：不得在持行锁的事务内借池第二条连接（12-03 池耗尽根因）
+    let site_tz = crate::relay::relay_settings::get_cached_site_timezone(&state.db).await;
+    let user_td = if pre_deduction > 0.0 {
+        if let Some(tid) = token_id {
+            let td = crate::api::date_helper::resolve_user_timedisplay_name(
+                &state.db, user_id, &site_tz,
+            )
+            .await;
+            state
+                .quota_memory
+                .warm_slot(&state.db, tid, &td, &super::quota_memory::neutral_limits())
+                .await;
+            Some(td)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     match state.db.pool.begin().await {
         Ok(mut tx) => {
             // 原子 CAS：仅当 billing_detail 仍含"冻结"且未被用户取消(499)时才更新，防止并发双重退款
@@ -1893,24 +1938,19 @@ pub(crate) async fn execute_refund_tx(
                     )).bind(balance_refund).bind(gift_refund).bind(user_id)
                     .execute(&mut *tx).await?;
 
-                        let site_tz =
-                            crate::relay::relay_settings::get_cached_site_timezone(&state.db).await;
                         if let Some(tid) = token_id {
-                            let user_td = crate::api::date_helper::resolve_user_timedisplay_name(
-                                &state.db, user_id, &site_tz,
-                            )
-                            .await;
+                            let user_td = user_td.as_deref().unwrap_or(&site_tz);
                             crate::relay::token_quota::refund(
                                 &state.db,
                                 &mut tx,
                                 tid,
                                 pre_deduction,
-                                &user_td,
+                                user_td,
                             )
                             .await?;
                             state
                                 .quota_memory
-                                .apply_refund_ensured(&state.db, tid, &user_td, pre_deduction)
+                                .apply_refund_ensured(&state.db, tid, user_td, pre_deduction)
                                 .await;
                         }
                         if let Some(cid) = channel_id {

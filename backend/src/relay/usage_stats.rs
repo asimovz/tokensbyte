@@ -56,15 +56,17 @@ fn stats_upsert_sql_template() -> String {
         fail_count = EXCLUDED.fail_count".to_string()
 }
 
-/// 按本地自然日推进；失败即中止；日间短暂让出连接池。
+/// 跨节点互斥锁名：三节点定时、启动回填、手动校准共用一把，同一时刻只有一个在跑。
+const SYNC_LOCK_KEY: &str = "cron_daily_stats";
+
+/// 会话级 advisory 锁防三节点同扫 logs（12-04 池耗尽根因）：加锁/解锁必须同一连接，
+/// 故独占一条池连接直至任务结束再显式释放；进程崩溃连接断开时由 PG 自动释放。
 async fn perform_batch_sync(
     state: &Arc<AppState>,
     start: NaiveDate,
     end: NaiveDate,
     task_name: &str,
 ) -> AppResult<()> {
-    use chrono::Duration;
-
     if start >= end {
         tracing::info!(
             "[{}] 落地表数据已是最新，无需同步。范围: {:?} 至 {:?}",
@@ -74,6 +76,51 @@ async fn perform_batch_sync(
         );
         return Ok(());
     }
+
+    let mut lock_conn = state.db.pool.acquire().await?;
+    let got: bool = sqlx::query_scalar(&state.db.format_query(
+        "SELECT pg_try_advisory_lock(hashtext(?))",
+    ))
+    .bind(SYNC_LOCK_KEY)
+    .fetch_one(&mut *lock_conn)
+    .await
+    .unwrap_or(false);
+    if !got {
+        tracing::info!(
+            "[{}] 其他节点持有同步锁，本节点跳过。范围: {:?} 至 {:?}",
+            task_name,
+            start,
+            end
+        );
+        return Ok(());
+    }
+
+    let result = run_batch_sync_days(state, start, end, task_name).await;
+
+    if let Err(e) = sqlx::query(&state.db.format_query(
+        "SELECT pg_advisory_unlock(hashtext(?))",
+    ))
+    .bind(SYNC_LOCK_KEY)
+    .execute(&mut *lock_conn)
+    .await
+    {
+        tracing::warn!(
+            "[{}] 释放同步锁失败（连接关闭时将自动释放）: {:?}",
+            task_name,
+            e
+        );
+    }
+    result
+}
+
+/// 按本地自然日推进；失败即中止；批间间隔让出 IO/连接池。
+async fn run_batch_sync_days(
+    state: &Arc<AppState>,
+    start: NaiveDate,
+    end: NaiveDate,
+    task_name: &str,
+) -> AppResult<()> {
+    use chrono::Duration;
 
     let archive_tz = archive_timezone(state).await;
     let sql = state.db.format_query(&stats_upsert_sql_template());
@@ -112,7 +159,8 @@ async fn perform_batch_sync(
 
         current_day += Duration::days(1);
         if current_day < end {
-            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            // 批间 3s：摊平日级索引扫的随机 IO 峰值（12-04 80ms 间隔叠加三节点同跑打爆池）
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
         }
     }
 
@@ -128,7 +176,8 @@ fn local_ymd_num(local: chrono::DateTime<Tz>) -> u32 {
     (local.year() as u32) * 10000 + (local.month() as u32) * 100 + (local.day() as u32)
 }
 
-/// 睡到站点时区下一次 00:00 再跑增量同步；当日 0 点窗内失败则 5 分钟重试，避免全天空转。
+/// 睡到站点时区下一次 00:40 再跑增量同步（与 0 点上游风暴/日切高峰错峰，12-04）；
+/// 当日 00:40–01:00 窗内失败则 5 分钟重试，避免全天空转。
 pub async fn run_daily_stats_loop(
     state: Arc<AppState>,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
@@ -142,14 +191,19 @@ pub async fn run_daily_stats_loop(
         let local_now = chrono::Utc::now().with_timezone(&archive_tz);
         let today_num = local_ymd_num(local_now);
         let retry_in_window = local_now.hour() == 0
+            && local_now.minute() >= 40
             && LAST_SYNC_DATE.load(std::sync::atomic::Ordering::Relaxed) != today_num;
 
         let wait = if retry_in_window {
             std::time::Duration::from_secs(300)
         } else {
-            let next_naive = (local_now.date_naive() + Duration::days(1))
-                .and_hms_opt(0, 0, 0)
-                .unwrap();
+            let next_naive = if local_now.hour() == 0 && local_now.minute() < 40 {
+                local_now.date_naive().and_hms_opt(0, 40, 0).unwrap()
+            } else {
+                (local_now.date_naive() + Duration::days(1))
+                    .and_hms_opt(0, 40, 0)
+                    .unwrap()
+            };
             match next_naive.and_local_timezone(archive_tz).single() {
                 Some(next_local) => (next_local.with_timezone(&chrono::Utc) - chrono::Utc::now())
                     .to_std()
@@ -169,13 +223,13 @@ pub async fn run_daily_stats_loop(
     }
 }
 
-/// 定时增量更新最近 3 天（站点 timedisplay 本地日切后首小时）
+/// 定时增量更新最近 3 天（站点 timedisplay 本地日切后 00:40 触发）
 pub async fn sync_daily_stats(state: &Arc<AppState>) -> AppResult<()> {
     use chrono::{Duration, Timelike};
 
     let archive_tz = archive_timezone(state).await;
     let local_now = chrono::Utc::now().with_timezone(&archive_tz);
-    if local_now.hour() != 0 {
+    if local_now.hour() != 0 || local_now.minute() < 40 {
         return Ok(());
     }
 

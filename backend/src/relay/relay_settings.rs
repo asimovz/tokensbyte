@@ -61,6 +61,14 @@ impl<T: Clone> CacheSlot<T> {
         (Instant::now().duration_since(cell.at) < CACHE_TTL).then(|| cell.value.clone())
     }
 
+    /// 忽略过期时间读取当前缓存值（fail-open 回退用）
+    fn get_stale(&self) -> Option<T> {
+        let Ok(guard) = self.lock().read() else {
+            return None;
+        };
+        guard.as_ref().map(|cell| cell.value.clone())
+    }
+
     /// 不覆盖未过期条目（写穿 / 并发先填优先）
     fn fill_miss(&self, value: T) -> T {
         let Ok(mut guard) = self.lock().write() else {
@@ -152,20 +160,29 @@ pub fn invalidate_all() {
     HA_ENABLED.clear();
 }
 
+/// HA 开关读取 fail-open（12-01 修复）：读库失败时**不写缓存**、沿用上一次成功值；
+/// 从未成功读过则默认开启并打 error。避免瞬时 DB 抖动把整组 HA 渠道过滤 60 秒。
 pub async fn get_cached_ha_enabled(db: &Database) -> bool {
-    HA_ENABLED
-        .get_or_load(async {
-            let enabled: Option<i64> = sqlx::query_scalar(
-                &db.format_query("SELECT is_enabled FROM plugins WHERE name = ?"),
-            )
-            .bind(HA_PLUGIN_NAME)
-            .fetch_optional(&db.pool)
-            .await
-            .ok()
-            .flatten();
-            enabled == Some(1)
-        })
-        .await
+    if let Some(v) = HA_ENABLED.get() {
+        return v;
+    }
+    match sqlx::query_scalar::<_, i64>(
+        &db.format_query("SELECT is_enabled FROM plugins WHERE name = ?"),
+    )
+    .bind(HA_PLUGIN_NAME)
+    .fetch_optional(&db.pool)
+    .await
+    {
+        Ok(v) => HA_ENABLED.fill_miss(v == Some(1)),
+        Err(e) => {
+            tracing::error!(
+                "[RelaySettings] HA 开关读取失败，fail-open 沿用旧值: {}（当前值={:?}）",
+                e,
+                HA_ENABLED.get_stale()
+            );
+            HA_ENABLED.get_stale().unwrap_or(true)
+        }
+    }
 }
 
 pub async fn enforce_video_inflight_gate(
