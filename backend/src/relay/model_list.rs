@@ -6,9 +6,10 @@
  */
 
 //! GET /v1/models & GET /api/v3/models
-//! 返回系统模型列表，数据源为模型广场已启用的模型。
+//! 返回**该令牌真发得通**的模型：模型广场可见 ∩ 该用户等级配置的模型 ∩ 令牌模型白名单。
 //! 响应格式兼容 OpenAI 标准（火山方舟 /api/v3/models 格式与 OpenAI 一致）。
 
+use crate::api::user_models::accessible_mids_for_user;
 use crate::models::ApiToken;
 use crate::{error::AppResult, AppState};
 use axum::{
@@ -21,7 +22,7 @@ use std::sync::Arc;
 /// GET /v1/models | /api/v3/models — 获取可用模型列表
 pub async fn list_models(
     State(state): State<Arc<AppState>>,
-    Extension(_token): Extension<ApiToken>,
+    Extension(token): Extension<ApiToken>,
 ) -> AppResult<Json<serde_json::Value>> {
     // 首先读取模型广场配置，复用 whitelist/blacklist 逻辑筛选可见模型
     let is_mp_enabled: bool = sqlx::query_scalar::<_, i64>(
@@ -81,6 +82,10 @@ pub async fn list_models(
 
     // 读取模型广场配置，复用 whitelist/blacklist 逻辑筛选可见模型
 
+    // 该令牌所属用户等级配置的模型（与用户模型抽屉、选渠判据同源）。
+    // 取数失败直接上抛，不降级成空集合或全量列表。
+    let allowed_mids = accessible_mids_for_user(&state, &token.user_id).await?;
+
     let mut data: Vec<serde_json::Value> = Vec::new();
 
     for m in &models {
@@ -95,6 +100,16 @@ pub async fn list_models(
             .and_then(|v| v.as_bool())
             .unwrap_or(is_blacklist); // 白名单模式默认隐藏，黑名单模式默认展示
         if !is_enabled {
+            continue;
+        }
+
+        // 等级收窄：该用户等级没有渠道配到的模型不返回
+        if !allowed_mids.contains(&m.mid) {
+            continue;
+        }
+
+        // 令牌级模型白名单（与 relay/proxy.rs 的拦截同源），空 = 不限制
+        if !token.is_model_allowed(&m.model_id) {
             continue;
         }
 

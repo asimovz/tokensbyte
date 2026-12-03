@@ -304,6 +304,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(tokens::list_tokens).post(tokens::create_token),
         )
         .route(
+            "/tokens/available-models",
+            get(tokens::list_available_models),
+        )
+        .route(
             "/tokens/{id}",
             put(tokens::update_token).delete(tokens::delete_token),
         )

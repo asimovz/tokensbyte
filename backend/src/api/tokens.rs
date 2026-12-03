@@ -513,3 +513,37 @@ pub async fn reset_token_usage(
     updated.token_key = mask_token_key(&updated.token_key);
     Ok(Json(updated))
 }
+
+/// GET /tokens/available-models — 令牌页「模型限制」下拉的数据源。
+///
+/// 返回当前登录用户等级在渠道里配置过的启用模型，判据与 `GET /v1/models`、
+/// 后台用户模型抽屉同源。刻意**不套令牌自身的 `allowed_models`**：
+/// 否则编辑已有令牌时，原先勾选项会因为被白名单过滤而显示不出来。
+pub async fn list_available_models(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<auth::Claims>,
+) -> AppResult<Json<serde_json::Value>> {
+    let mids = crate::api::user_models::accessible_mids_for_user(&state, &claims.sub).await?;
+
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
+        &state.db.format_query(
+            "SELECT COALESCE(CAST(mid AS VARCHAR), ''), COALESCE(CAST(model_id AS VARCHAR), ''), \
+                    COALESCE(CAST(name AS VARCHAR), '') \
+             FROM models WHERE is_active = 1 ORDER BY id ASC",
+        ),
+    )
+    .fetch_all(&state.db.pool)
+    .await?;
+
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let data: Vec<serde_json::Value> = rows
+        .iter()
+        .filter(|(mid, model_id, _)| !model_id.is_empty() && mids.contains(mid))
+        .filter(|(_, model_id, _)| seen.insert(model_id.clone()))
+        .map(|(_, model_id, name)| {
+            serde_json::json!({ "model_id": model_id, "name": name })
+        })
+        .collect();
+
+    Ok(Json(serde_json::json!({ "data": data })))
+}

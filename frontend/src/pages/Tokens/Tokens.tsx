@@ -162,11 +162,11 @@ const Tokens: React.FC = () => {
   const fetchAvailableModels = async () => {
     setModelsLoading(true);
     try {
-      // 与模型广场一致：仅加载广场中已展示的模型（隐藏/未启用的不出现）
-      const res = await (request.get('/marketplace/public') as Promise<{
-        models?: Array<{ model_id: string; name?: string }>;
+      // 与 /v1/models 同源：只列当前账号等级在渠道里配置过的模型（后台判据 = channels.user_groups/models）
+      const res = await (request.get('/tokens/available-models') as Promise<{
+        data?: Array<{ model_id: string; name?: string }>;
       }>);
-      const models = res?.models || [];
+      const models = res?.data || [];
       const seen = new Set<string>();
       setAvailableModels(models.filter((m) => {
         if (!m.model_id || seen.has(m.model_id)) return false;

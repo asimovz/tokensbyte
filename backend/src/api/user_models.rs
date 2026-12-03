@@ -361,3 +361,167 @@ pub async fn list_user_models(
         "unreachable_discounts": unreachable,
     })))
 }
+
+/// 该用户等级在选渠判据下的匹配键：`group_key` 与等级 ID 两种写法都收。
+/// 用户不存在或等级为空时返回空集合 —— 与选渠一致，只剩「不限等级」渠道可命中。
+pub async fn level_match_keys(
+    state: &Arc<AppState>,
+    user_id: &str,
+) -> AppResult<HashSet<String>> {
+    let row: Option<(String, String)> = sqlx::query_as(
+        &state.db.format_query(
+            "SELECT COALESCE(CAST(u.user_group AS VARCHAR), ''), \
+                    COALESCE(CAST(ul.id AS VARCHAR), '0') \
+             FROM users u LEFT JOIN user_levels ul ON u.user_group = ul.group_key \
+             WHERE u.id = ?",
+        ),
+    )
+    .bind(user_id)
+    .fetch_optional(&state.db.pool)
+    .await?;
+
+    let mut keys: HashSet<String> = HashSet::new();
+    if let Some((group_key, level_id)) = row {
+        if !group_key.is_empty() {
+            keys.insert(group_key);
+        }
+        if level_id != "0" {
+            keys.insert(level_id);
+        }
+    }
+    Ok(keys)
+}
+
+/// 该用户等级配置的启用模型 `mid` 集合 —— `relay/router.rs` 选渠判据的反向枚举。
+/// `GET /v1/models`、`GET /tokens/available-models` 与上面的用户模型抽屉共用本判据。
+pub async fn accessible_mids_for_user(
+    state: &Arc<AppState>,
+    user_id: &str,
+) -> AppResult<HashSet<String>> {
+    let keys = level_match_keys(state, user_id).await?;
+
+    let chan_rows: Vec<(String, String, String, String, String, String, String)> = sqlx::query_as(
+        &state.db.format_query(
+            "SELECT COALESCE(CAST(id AS VARCHAR), ''), COALESCE(CAST(name AS VARCHAR), ''), \
+                    COALESCE(CAST(provider_type AS VARCHAR), ''), COALESCE(CAST(models AS VARCHAR), ''), \
+                    COALESCE(CAST(user_groups AS VARCHAR), ''), COALESCE(CAST(exclude_user_groups AS VARCHAR), ''), \
+                    COALESCE(CAST(config AS VARCHAR), '') \
+             FROM channels WHERE status = 1",
+        ),
+    )
+    .fetch_all(&state.db.pool)
+    .await?;
+
+    let model_rows: Vec<(String, String)> = sqlx::query_as(
+        &state.db.format_query(
+            "SELECT COALESCE(CAST(mid AS VARCHAR), ''), COALESCE(CAST(model_id AS VARCHAR), '') \
+             FROM models WHERE is_active = 1",
+        ),
+    )
+    .fetch_all(&state.db.pool)
+    .await?;
+
+    let mut name_to_mids: HashMap<String, Vec<String>> = HashMap::new();
+    let mut all_mids: Vec<String> = Vec::new();
+    for (mid, model_id) in &model_rows {
+        name_to_mids
+            .entry(model_id.clone())
+            .or_default()
+            .push(mid.clone());
+        all_mids.push(mid.clone());
+    }
+    let mid_set: HashSet<String> = all_mids.iter().cloned().collect();
+
+    let mut out: HashSet<String> = HashSet::new();
+    for (id, name, provider_type, models, user_groups, exclude_user_groups, config) in chan_rows {
+        let chan = ChanRow {
+            id,
+            name,
+            provider_type,
+            models,
+            user_groups,
+            exclude_user_groups,
+            config,
+        };
+        if channel_matches_user(&chan, &keys).is_none() {
+            continue;
+        }
+        for mid in expand_model_entries(&chan, &mid_set, &name_to_mids, &all_mids) {
+            out.insert(mid);
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chan(models: &str, user_groups: &str, exclude: &str) -> ChanRow {
+        ChanRow {
+            id: "1".to_string(),
+            name: "c".to_string(),
+            provider_type: "openai".to_string(),
+            models: models.to_string(),
+            user_groups: user_groups.to_string(),
+            exclude_user_groups: exclude.to_string(),
+            config: "{}".to_string(),
+        }
+    }
+
+    fn keys(items: &[&str]) -> HashSet<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn level_group_key_and_level_id_both_match() {
+        let by_key = chan(r#"["m00001"]"#, r#"["vip"]"#, "[]");
+        let by_id = chan(r#"["m00001"]"#, r#"["12"]"#, "[]");
+        let user_keys = keys(&["vip", "12"]);
+        assert_eq!(channel_matches_user(&by_key, &user_keys), Some(true));
+        assert_eq!(channel_matches_user(&by_id, &user_keys), Some(true));
+    }
+
+    #[test]
+    fn exclude_wins_over_group_allow() {
+        let c = chan(r#"["m00001"]"#, r#"["vip"]"#, r#"["vip"]"#);
+        assert_eq!(channel_matches_user(&c, &keys(&["vip", "12"])), None);
+    }
+
+    #[test]
+    fn empty_user_groups_is_open_to_all() {
+        let c = chan(r#"["m00001"]"#, "[]", "[]");
+        assert_eq!(channel_matches_user(&c, &keys(&[])), Some(false));
+    }
+
+    #[test]
+    fn empty_models_expands_to_all_active() {
+        let c = chan("[]", "[]", "[]");
+        let all = vec!["m00001".to_string(), "m00002".to_string()];
+        let mid_set: HashSet<String> = all.iter().cloned().collect();
+        let mut name_to_mids: HashMap<String, Vec<String>> = HashMap::new();
+        name_to_mids.insert("qwen4-max".to_string(), vec!["m00002".to_string()]);
+        assert_eq!(
+            expand_model_entries(&c, &mid_set, &name_to_mids, &all),
+            vec!["m00001".to_string(), "m00002".to_string()]
+        );
+    }
+
+    #[test]
+    fn model_entries_accept_mid_and_legacy_model_id() {
+        let all = vec!["m00001".to_string(), "m00002".to_string()];
+        let mid_set: HashSet<String> = all.iter().cloned().collect();
+        let mut name_to_mids: HashMap<String, Vec<String>> = HashMap::new();
+        name_to_mids.insert("qwen4-max".to_string(), vec!["m00002".to_string()]);
+
+        let mixed = chan(r#"["m00001", "qwen4-max"]"#, "[]", "[]");
+        assert_eq!(
+            expand_model_entries(&mixed, &mid_set, &name_to_mids, &all),
+            vec!["m00001".to_string(), "m00002".to_string()]
+        );
+
+        // 空串与畸形文本不算通配
+        let broken = chan("", "[]", "[]");
+        assert!(expand_model_entries(&broken, &mid_set, &name_to_mids, &all).is_empty());
+    }
+}
