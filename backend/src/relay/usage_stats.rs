@@ -78,13 +78,24 @@ async fn perform_batch_sync(
     }
 
     let mut lock_conn = state.db.pool.acquire().await?;
-    let got: bool = sqlx::query_scalar(&state.db.format_query(
+    let got: bool = match sqlx::query_scalar::<_, bool>(&state.db.format_query(
         "SELECT pg_try_advisory_lock(hashtext(?))",
     ))
     .bind(SYNC_LOCK_KEY)
     .fetch_one(&mut *lock_conn)
     .await
-    .unwrap_or(false);
+    {
+        Ok(got) => got,
+        // SQL 报错不能当成「其他节点持锁」：那会让调用方把当天标记成已同步，汇总表静默缺一天
+        Err(e) => {
+            tracing::error!(
+                "[{}] 同步锁申请失败（非其他节点持锁），本次同步中止: {:?}",
+                task_name,
+                e
+            );
+            return Err(e.into());
+        }
+    };
     if !got {
         tracing::info!(
             "[{}] 其他节点持有同步锁，本节点跳过。范围: {:?} 至 {:?}",
