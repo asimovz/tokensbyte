@@ -628,6 +628,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/user/balance", get(crate::relay::balance::user_balance))
         // 语音合成
         .route("/audio/speech", post(crate::relay::audio::audio_speech))
+        // 向量与排序的基础路径，与 proxy::category_endpoint 的基准值逐字一致
+        .route(
+            "/embeddings",
+            post(crate::relay::generic::generic_relay),
+        )
+        .route("/rerank", post(crate::relay::generic::generic_relay))
         // 模型列表
         .route("/models", get(crate::relay::model_list::list_models))
         .route_layer(axum_middleware::from_fn_with_state(
