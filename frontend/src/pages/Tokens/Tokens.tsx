@@ -6,7 +6,7 @@
  */
 
 import React, { useEffect, useState } from 'react';
-import { Table, Button, Space, Tag, Modal, Form, Input, InputNumber, message, Popconfirm, Card, Typography, Tooltip, Row, Col, Grid, theme, Spin, Dropdown, Progress, Checkbox, Select } from 'antd';
+import { Table, Button, Space, Tag, Modal, Form, Input, InputNumber, message, Popconfirm, Card, Typography, Tooltip, Row, Col, Grid, theme, Spin, Dropdown, Progress, Select } from 'antd';
 import AppSwitch from '../../components/AppSwitch';
 import MobileCardList, { MobileCard, CardRow, CardActions } from '../../components/MobileCardList';
 import { PlusOutlined, EditOutlined, DeleteOutlined, CopyOutlined, SyncOutlined, EyeOutlined, EyeInvisibleOutlined, KeyOutlined, CheckOutlined, ArrowLeftOutlined, DollarOutlined, BarChartOutlined, EllipsisOutlined, PieChartOutlined, InfoCircleOutlined, FileTextOutlined, ClearOutlined } from '@ant-design/icons';
@@ -42,6 +42,7 @@ const Tokens: React.FC = () => {
   const [detailRefreshing, setDetailRefreshing] = useState(false);
   const [isModalVisible, setIsModalVisible] = useState(false);
   const [editingToken, setEditingToken] = useState<ApiToken | null>(null);
+  const [togglingId, setTogglingId] = useState<number | null>(null);
   const [form] = Form.useForm();
   const [passwordForm] = Form.useForm();
   const screens = useBreakpoint();
@@ -53,11 +54,6 @@ const Tokens: React.FC = () => {
   const [periodicQuotaEnabled, setPeriodicQuotaEnabled] = useState(false);
   const [ipFilterEnabled, setIpFilterEnabled] = useState(false);
   const [copiedId, setCopiedId] = useState<number | null>(null);
-
-  // 高可用通道确认弹窗状态
-  const [isHAConfirmModalOpen, setIsHAConfirmModalOpen] = useState(false);
-  const [haConfirmDismiss, setHaConfirmDismiss] = useState(false);
-  const [tempValues, setTempValues] = useState<any>(null);
 
   const sectionContainerStyle: React.CSSProperties = {
     marginBottom: '16px',
@@ -89,6 +85,12 @@ const Tokens: React.FC = () => {
   const [revealingTokenId, setRevealingTokenId] = useState<number | null>(null);
   const [revealedKeys, setRevealedKeys] = useState<Record<number, string>>({});
   const [revealLoading, setRevealLoading] = useState(false);
+  const [createdKeyModalOpen, setCreatedKeyModalOpen] = useState(false);
+  const [createdTokenKey, setCreatedTokenKey] = useState('');
+  const closeCreatedKeyModal = () => {
+    setCreatedKeyModalOpen(false);
+    setCreatedTokenKey('');
+  };
 
   // 令牌额度使用详情弹窗状态
   const [isDetailModalOpen, setIsDetailModalOpen] = useState(false);
@@ -160,11 +162,11 @@ const Tokens: React.FC = () => {
   const fetchAvailableModels = async () => {
     setModelsLoading(true);
     try {
-      // 与模型广场一致：仅加载广场中已展示的模型（隐藏/未启用的不出现）
-      const res = await (request.get('/marketplace/public') as Promise<{
-        models?: Array<{ model_id: string; name?: string }>;
+      // 与 /v1/models 同源：只列当前账号等级在渠道里配置过的模型（后台判据 = channels.user_groups/models）
+      const res = await (request.get('/tokens/available-models') as Promise<{
+        data?: Array<{ model_id: string; name?: string }>;
       }>);
-      const models = res?.models || [];
+      const models = res?.data || [];
       const seen = new Set<string>();
       setAvailableModels(models.filter((m) => {
         if (!m.model_id || seen.has(m.model_id)) return false;
@@ -265,6 +267,19 @@ const Tokens: React.FC = () => {
     setIsModalVisible(true);
   };
 
+  const handleToggleActive = async (record: ApiToken, checked: boolean) => {
+    setTogglingId(record.id);
+    try {
+      await request.put(`/tokens/${record.id}`, { is_active: checked ? 1 : 0 });
+      message.success(t('common.success'));
+      fetchTokens();
+    } catch (e) {
+      console.error(e);
+    } finally {
+      setTogglingId(null);
+    }
+  };
+
   const handleDelete = async (id: number) => {
     try {
       await request.delete(`/tokens/${id}`);
@@ -275,7 +290,7 @@ const Tokens: React.FC = () => {
     }
   };
 
-  const executeSave = async (formValues: any, shouldDismissHA: boolean) => {
+  const executeSave = async (formValues: any) => {
     const data = {
       ...formValues,
       quota_limit: (formValues.quota_limit === undefined || formValues.quota_limit === null) ? -1 : formValues.quota_limit,
@@ -300,31 +315,19 @@ const Tokens: React.FC = () => {
       const res = editingToken
         ? await (request as any).put(`/tokens/${editingToken.id}`, data, { skipErrorHandler: true })
         : await (request as any).post('/tokens', data, { skipErrorHandler: true });
-      if (shouldDismissHA) {
-        const tokenId = editingToken?.id ?? res?.id;
-        if (tokenId) localStorage.setItem(`ha_confirm_dismiss_${tokenId}`, 'true');
-      }
       message.success(t('common.success'));
       setIsModalVisible(false);
       fetchTokens();
+      if (!editingToken && typeof res?.token_key === 'string' && res.token_key) {
+        setCreatedTokenKey(res.token_key);
+        setCreatedKeyModalOpen(true);
+      }
     } catch (e: any) {
       const serverMsg = e?.response?.data?.error?.message || e?.message || t('tokens.create_failed', '创建失败');
       setIsModalVisible(false);
       message.error(serverMsg);
     } finally {
       setSaving(false);
-    }
-  };
-
-  const handleSave = async (values: { allowed_models?: string[]; allowed_ips?: string; [key: string]: unknown }) => {
-    const isDismissed = editingToken && localStorage.getItem(`ha_confirm_dismiss_${editingToken.id}`) === 'true';
-
-    if (values.high_availability && !isDismissed) {
-      setTempValues(values);
-      setHaConfirmDismiss(false);
-      setIsHAConfirmModalOpen(true);
-    } else {
-      executeSave(values, false);
     }
   };
 
@@ -439,9 +442,17 @@ const Tokens: React.FC = () => {
               <Tag color={scopeColor} style={{ margin: 0, fontSize: '11px', padding: '0 4px', lineHeight: '16px' }}>
                 {scopeLabel}
               </Tag>
-              <Tag color={isActive ? 'success' : 'default'} style={{ margin: 0, fontSize: '11px', padding: '0 4px', lineHeight: '16px' }}>
-                {isActive ? t('common.active', '启用') : t('common.disabled', '禁用')}
-              </Tag>
+              <Space size={4} style={{ margin: 0 }}>
+                <AppSwitch
+                  size="small"
+                  checked={isActive}
+                  loading={togglingId === record.id}
+                  onChange={(checked) => handleToggleActive(record, checked)}
+                />
+                <Text type="secondary" style={{ fontSize: '11px', lineHeight: '16px' }}>
+                  {isActive ? t('common.active', '启用') : t('common.disabled', '禁用')}
+                </Text>
+              </Space>
             </Space>
           </Space>
         );
@@ -773,7 +784,15 @@ const Tokens: React.FC = () => {
                         {record.kid ? <Tag color="default" style={{ fontFamily: 'monospace', fontSize: 11, margin: 0 }}>{record.kid}</Tag> : <Text type="secondary">-</Text>}
                       </CardRow>
                       <CardRow label={t('tokens.key_status')} compact={true}>
-                        <Tag color="default" style={{ margin: 0 }}>{record.is_active ? t('common.active') : t('common.disabled')}</Tag>
+                        <Space size={6}>
+                          <AppSwitch
+                            size="small"
+                            checked={record.is_active === 1 || record.is_active === true}
+                            loading={togglingId === record.id}
+                            onChange={(checked) => handleToggleActive(record, checked)}
+                          />
+                          <Text type="secondary" style={{ fontSize: 12 }}>{record.is_active ? t('common.active') : t('common.disabled')}</Text>
+                        </Space>
                       </CardRow>
                       <CardRow label={t('tokens.available_quota')} compact={true}>
                         <Space direction="vertical" size={0}>
@@ -948,7 +967,7 @@ const Tokens: React.FC = () => {
               </Text>
             </div>
 
-            <Form form={form} layout="vertical" onFinish={handleSave} onFinishFailed={() => setSaving(false)}>
+            <Form form={form} layout="vertical" onFinish={executeSave} onFinishFailed={() => setSaving(false)}>
               
               {/* 区块一：基础配置 */}
               <div style={sectionContainerStyle}>
@@ -1387,6 +1406,48 @@ const Tokens: React.FC = () => {
         </Form>
       </Modal>
 
+      {/* 新建成功后展示完整密钥：列表只有脱敏值，关掉后要看就得走密码验证 */}
+      <Modal
+        title={t('tokens.save_api_key_title', '保存你的 API Key')}
+        open={createdKeyModalOpen}
+        onCancel={closeCreatedKeyModal}
+        footer={
+          <Button type="primary" onClick={closeCreatedKeyModal}>
+            {t('tokens.i_saved', '我已保存')}
+          </Button>
+        }
+        destroyOnHidden
+        width={560}
+      >
+        <div style={{ fontSize: 13, lineHeight: 1.8, marginBottom: 16 }}>
+          {t('tokens.save_api_key_desc_prefix', '请复制并妥善保存此 API Key，')}
+          <strong>{t('tokens.save_api_key_desc_bold', '仅在创建时可见可复制')}</strong>
+          {t('tokens.save_api_key_desc_suffix', '，请勿泄露给他人。列表中仅显示脱敏值。')}
+        </div>
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 12,
+            padding: '12px 14px',
+            borderRadius: 8,
+            border: `1px solid ${themeToken.colorBorderSecondary}`,
+            background: themeToken.colorFillQuaternary,
+          }}
+        >
+          <Text style={{ flex: 1, fontFamily: 'monospace', fontSize: 13, lineHeight: 1.8, wordBreak: 'break-all', userSelect: 'all' }}>
+            {createdTokenKey}
+          </Text>
+          <Tooltip title={copiedId === -1 ? t('tokens.copied', '已复制!') : t('tokens.copy_hint')}>
+            <Button
+              type="text"
+              icon={copiedId === -1 ? <CheckOutlined style={{ color: themeToken.colorText }} /> : <CopyOutlined />}
+              onClick={() => handleCopy(createdTokenKey, -1)}
+            />
+          </Tooltip>
+        </div>
+      </Modal>
+
       {/* 额度使用详情弹窗 */}
       <Modal
         title={
@@ -1544,32 +1605,6 @@ const Tokens: React.FC = () => {
         </div>
       </Modal>
 
-      {/* 开启高可用通道确认弹窗 */}
-      <Modal
-        title={t('tokens.ha_confirm_title')}
-        open={isHAConfirmModalOpen}
-        onCancel={() => {
-          setIsHAConfirmModalOpen(false);
-          setSaving(false);
-        }}
-        onOk={() => {
-          setIsHAConfirmModalOpen(false);
-          executeSave(tempValues, haConfirmDismiss);
-        }}
-        okText={t('common.confirm')}
-        cancelText={t('common.cancel')}
-      >
-        <div style={{ marginTop: '12px' }}>
-          <p style={{ margin: 0, lineHeight: '1.6', fontSize: '14px', color: isLight ? '#3f3f46' : '#d4d4d8' }}>
-            {t('tokens.ha_confirm_body')}
-          </p>
-          <div style={{ marginTop: '16px' }}>
-            <Checkbox checked={haConfirmDismiss} onChange={(e) => setHaConfirmDismiss(e.target.checked)}>
-              {t('tokens.ha_confirm_dont_ask')}
-            </Checkbox>
-          </div>
-        </div>
-      </Modal>
     </Card>
   );
 };
@@ -1659,7 +1694,7 @@ const QuotaProgressItem: React.FC<{
           width={36} 
           strokeWidth={8}
           strokeColor={isUnlimited ? '#3b82f6' : strokeColor} // 蓝/绿/黄/红
-          trailColor={isLight ? '#e4e4e7' : '#27272a'}
+          railColor={isLight ? '#e4e4e7' : '#27272a'}
           showInfo={false}
         />
       </div>

@@ -45,6 +45,14 @@ pub struct ExtractedFeatures {
     pub web_search: Option<i32>,
     /// 峰谷时段倍率快照（请求开始/冻结时锁定；异步结算优先使用，避免跨时段变价）
     pub time_multiplier: Option<f64>,
+    /// 输入/参考视频总时长（秒），取自上游 usage，仅 video_seconds_io 消费
+    pub video_ref_seconds: Option<f64>,
+    /// 显式缓存创建 5m 档 Token 数（上游给了 TTL 明细时才有值）
+    pub cache_creation_5m: Option<i32>,
+    /// 显式缓存创建 1h 档 Token 数
+    pub cache_creation_1h: Option<i32>,
+    /// 请求体 `cache_control.ttl` 声明的档位（"5m"/"1h"）；混用多档按 5m
+    pub cache_ttl_declared: Option<String>,
 }
 
 /// content[].type 是否包含指定关键字
@@ -149,6 +157,67 @@ fn json_field_i32(obj: &Value, key: &str) -> i32 {
     obj.get(key).map(json_i32).unwrap_or(0)
 }
 
+/// 两层嵌套取整（如 usage.cache_creation.ephemeral_5m_input_tokens）
+#[inline]
+fn nested_json_field_i32(obj: &Value, parent: &str, key: &str) -> i32 {
+    obj.get(parent)
+        .and_then(|p| p.get(key))
+        .map(json_i32)
+        .unwrap_or(0)
+}
+
+/// 请求体里单个节点的 cache_control.ttl 是否为 1h（缺 ttl 按官方默认 5m）
+#[inline]
+fn marker_is_one_hour(item: &Value) -> bool {
+    item.get("cache_control")
+        .and_then(|cc| cc.get("ttl"))
+        .and_then(|v| v.as_str())
+        == Some("1h")
+}
+
+/// 有 cache_control 节点即记账；ttl=1h 记入 1h，其余（含只写 type=ephemeral）记入 5m
+fn note_cache_markers(arr: &[Value], has_5m: &mut bool, has_1h: &mut bool) {
+    for item in arr {
+        if item.get("cache_control").is_some() {
+            if marker_is_one_hour(item) {
+                *has_1h = true;
+            } else {
+                *has_5m = true;
+            }
+        }
+    }
+}
+
+/// 从请求体解析客户声明的显式缓存档位：仅 1h → "1h"；出现 5m（含与 1h 混用）→ "5m"；无标记 → None
+fn scan_cache_ttl(body: &Value) -> Option<String> {
+    let mut has_5m = false;
+    let mut has_1h = false;
+    // Anthropic：system[] / tools[] 的标记挂在数组元素本体上
+    for key in ["system", "tools"] {
+        if let Some(arr) = body.get(key).and_then(|v| v.as_array()) {
+            note_cache_markers(arr, &mut has_5m, &mut has_1h);
+        }
+    }
+    // messages[].content[] 与顶层 content[]：标记挂在内容块上；部分上游也允许挂在消息本体
+    for holder in ["messages", "content"] {
+        if let Some(arr) = body.get(holder).and_then(|v| v.as_array()) {
+            for item in arr {
+                note_cache_markers(std::slice::from_ref(item), &mut has_5m, &mut has_1h);
+                if let Some(parts) = item.get("content").and_then(|c| c.as_array()) {
+                    note_cache_markers(parts, &mut has_5m, &mut has_1h);
+                }
+            }
+        }
+    }
+    if has_5m {
+        Some("5m".to_string())
+    } else if has_1h {
+        Some("1h".to_string())
+    } else {
+        None
+    }
+}
+
 /// on/off：true→on，false→off
 #[inline]
 fn on_off(enabled: bool) -> String {
@@ -242,6 +311,7 @@ pub fn extract_request_features(body: &Value) -> ExtractedFeatures {
     let mut has_video = false;
     let mut has_audio = false;
     let mut duration_seconds = None;
+    let mut video_ref_seconds = None;
 
     // service_tier：根 / parameters；腾讯云 OffPeak=Enabled → flex
     let service_tier = body
@@ -428,6 +498,15 @@ pub fn extract_request_features(body: &Value) -> ExtractedFeatures {
         {
             input_images = Some(ii as i32);
         }
+        if let Some(in_sec) = usage
+            .get("input_video_duration")
+            .or_else(|| usage.get("input_seconds"))
+            .or_else(|| usage.get("InputSeconds"))
+            .and_then(parse_json_f64)
+            .filter(|&d| d > 0.0)
+        {
+            video_ref_seconds = Some(in_sec);
+        }
     }
     if input_images.is_none() {
         input_images = body
@@ -532,6 +611,10 @@ pub fn extract_request_features(body: &Value) -> ExtractedFeatures {
         version,
         web_search: None,
         time_multiplier: None,
+        video_ref_seconds,
+        cache_creation_5m: None,
+        cache_creation_1h: None,
+        cache_ttl_declared: scan_cache_ttl(body),
     }
 }
 
@@ -552,6 +635,11 @@ impl ExtractedFeatures {
         overwrite_if_some(&mut self.image_count, other.image_count);
         // 峰谷快照：已锁定的值不被后续 merge 冲掉
         set_opt_if_none(&mut self.time_multiplier, other.time_multiplier);
+        overwrite_if_some(&mut self.video_ref_seconds, other.video_ref_seconds);
+        // 请求侧声明的 ttl 与 usage 侧的 TTL 明细：先有者保留，后续 merge 不冲空
+        set_opt_if_none(&mut self.cache_ttl_declared, other.cache_ttl_declared);
+        set_opt_if_none(&mut self.cache_creation_5m, other.cache_creation_5m);
+        set_opt_if_none(&mut self.cache_creation_1h, other.cache_creation_1h);
     }
 
     /// 轮询结算：叠加终态响应特征，并应用厂商覆盖（顺序与历史一致，不可打乱）
@@ -820,6 +908,14 @@ pub struct UsageTokens {
     pub cache_write: i32,
     /// Claude 缓存创建 Token 数量（5m+1h 合并，不属于 prompt 子集）
     pub cache_creation: i32,
+    /// 缓存创建 5m 档（上游给 TTL 明细时才有值，用于分档计价）
+    pub cache_creation_5m: i32,
+    /// 缓存创建 1h 档
+    pub cache_creation_1h: i32,
+    /// Chat 写缓存 5m 档（prompt/input_tokens_details.cache_creation.ephemeral_5m_input_tokens）
+    pub cache_write_5m: i32,
+    /// Chat 写缓存 1h 档
+    pub cache_write_1h: i32,
     /// 音频输入 Token 数量（属于 prompt 的子集，用于豆包聊天分离计价）
     pub audio_tokens: i32,
     /// 音频缓存命中 Token 数量（属于 cached 的子集）
@@ -863,6 +959,12 @@ pub fn enrich_features_from_usage(features: &mut ExtractedFeatures, usage: &Usag
     if usage.cache_creation > 0 {
         features.cache_creation = Some(usage.cache_creation);
     }
+    if usage.cache_creation_5m > 0 {
+        features.cache_creation_5m = Some(usage.cache_creation_5m);
+    }
+    if usage.cache_creation_1h > 0 {
+        features.cache_creation_1h = Some(usage.cache_creation_1h);
+    }
     if usage.web_search > 0 {
         features.web_search = Some(usage.web_search);
     }
@@ -896,15 +998,40 @@ fn apply_usage_max(u: &mut UsageTokens, usage: &Value) {
         &mut u.audio_cached_tokens,
         max_usage_detail_i32(usage, "audio_cached_tokens"),
     );
-    // Claude 缓存创建（APImart: 5m+1h 合并，兜底: Claude 原生 cache_creation_input_tokens）
-    let cc_5m = json_field_i32(usage, "claude_cache_creation_5_m_tokens");
-    let cc_1h = json_field_i32(usage, "claude_cache_creation_1_h_tokens");
+    // Claude 缓存创建：先取 TTL 明细（原生嵌套 > APImart 扁平命名），无明细则用合并值
+    let mut cc_5m = nested_json_field_i32(usage, "cache_creation", "ephemeral_5m_input_tokens");
+    let mut cc_1h = nested_json_field_i32(usage, "cache_creation", "ephemeral_1h_input_tokens");
+    if cc_5m + cc_1h == 0 {
+        cc_5m = json_field_i32(usage, "claude_cache_creation_5_m_tokens");
+        cc_1h = json_field_i32(usage, "claude_cache_creation_1_h_tokens");
+    }
     let cc = if cc_5m + cc_1h > 0 {
         cc_5m + cc_1h
     } else {
         json_field_i32(usage, "cache_creation_input_tokens")
     };
     assign_max(&mut u.cache_creation, cc);
+    if cc_5m > 0 {
+        assign_max(&mut u.cache_creation_5m, cc_5m);
+    }
+    if cc_1h > 0 {
+        assign_max(&mut u.cache_creation_1h, cc_1h);
+    }
+    // Chat 写缓存分档（OpenAI 形状）：prompt_tokens_details / input_tokens_details 双路径
+    let mut w5 = 0;
+    let mut w1 = 0;
+    for det in ["prompt_tokens_details", "input_tokens_details"] {
+        if let Some(cc_node) = usage.get(det).and_then(|d| d.get("cache_creation")) {
+            w5 = w5.max(json_field_i32(cc_node, "ephemeral_5m_input_tokens"));
+            w1 = w1.max(json_field_i32(cc_node, "ephemeral_1h_input_tokens"));
+        }
+    }
+    if w5 > 0 {
+        assign_max(&mut u.cache_write_5m, w5);
+    }
+    if w1 > 0 {
+        assign_max(&mut u.cache_write_1h, w1);
+    }
     // 根级缓存命中兜底：Claude cache_read_input_tokens / DeepSeek prompt_cache_hit_tokens
     if u.cached == 0 {
         u.cached = json_field_i32(usage, "cache_read_input_tokens")
@@ -984,6 +1111,187 @@ pub fn parse_usage(response: &str) -> UsageTokens {
     }
 
     u
+}
+
+/// 响应体里是否存在实际输出内容（零输出不计费守卫专用，需求二 2026-11-03，v2 修正）。
+/// 返回 false = 能确定本次响应没有任何输出（空 delta 流 / 流内 error 事件 / 输出容器为空）。
+/// 返回 true  = 确有输出，或响应体判定不了（无响应体、非已知结构、一行 JSON 都解析不出）；
+/// 判定不了走 true 是保守计费分支，避免把图片/音频/自定义上游的未知字段误判成零输出。
+pub fn resp_has_output_content(response: Option<&str>) -> bool {
+    let Some(text) = response else { return true };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        return rhoc_decide(&v);
+    }
+    // SSE 文本：逐行取 JSON 事件，任一事件带输出即算有输出
+    let mut saw_event = false;
+    for line in trimmed.lines() {
+        let Some(payload) = sse_json_payload(line) else { continue };
+        let Ok(v) = serde_json::from_str::<Value>(payload) else { continue };
+        saw_event = true;
+        if rhoc_decide(&v) {
+            return true;
+        }
+    }
+    !saw_event
+}
+
+/// Some(true)=确有输出，Some(false)=确定无输出，None=判定不了（由调用方走保守计费分支）
+fn rhoc_decide(v: &Value) -> bool {
+    rhoc_obj_has_output(v).unwrap_or(true)
+}
+
+fn rhoc_str_nonempty(v: &Value, key: &str) -> bool {
+    v.get(key)
+        .and_then(|s| s.as_str())
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+}
+
+fn rhoc_arr_nonempty(v: &Value, key: &str) -> bool {
+    v.get(key)
+        .and_then(|a| a.as_array())
+        .map(|a| !a.is_empty())
+        .unwrap_or(false)
+}
+
+/// 上游在整包或流内事件里明确报错：200 状态码下的 stream_error、upstream_bad_request 等
+fn rhoc_is_error(v: &Value) -> bool {
+    v.get("error").map(|e| !e.is_null()).unwrap_or(false)
+}
+
+fn rhoc_output_keys(v: &Value) -> bool {
+    ["choices", "output", "content", "candidates"]
+        .iter()
+        .any(|k| v.get(*k).is_some())
+}
+
+fn rhoc_obj_has_output(v: &Value) -> Option<bool> {
+    if !v.is_object() {
+        return v.as_str().map(|s| !s.trim().is_empty());
+    }
+    // OpenAI Chat Completions（非流式 message / 流式 delta 同形）
+    if let Some(choices) = v.get("choices").and_then(|c| c.as_array()) {
+        for c in choices {
+            for holder in ["message", "delta"] {
+                if let Some(m) = c.get(holder) {
+                    if rhoc_str_nonempty(m, "content")
+                        || rhoc_str_nonempty(m, "reasoning_content")
+                        || rhoc_arr_nonempty(m, "tool_calls")
+                    {
+                        return Some(true);
+                    }
+                }
+            }
+            if rhoc_str_nonempty(c, "text") {
+                return Some(true);
+            }
+        }
+        return Some(false);
+    }
+    // Responses API
+    if let Some(out) = v.get("output") {
+        if rhoc_str_nonempty(v, "output_text") {
+            return Some(true);
+        }
+        if let Some(arr) = out.as_array() {
+            for item in arr {
+                if rhoc_str_nonempty(item, "text")
+                    || rhoc_arr_nonempty(item, "tool_calls")
+                    || item.get("function_call").is_some()
+                    || item.get("functionCall").is_some()
+                {
+                    return Some(true);
+                }
+                if let Some(contents) = item.get("content").and_then(|c| c.as_array()) {
+                    if contents.iter().any(|c| rhoc_str_nonempty(c, "text")) {
+                        return Some(true);
+                    }
+                }
+            }
+            return Some(false);
+        }
+    }
+    // Anthropic Messages：content 可为字符串或块数组
+    if let Some(content) = v.get("content") {
+        if let Some(s) = content.as_str() {
+            return Some(!s.trim().is_empty());
+        }
+        if let Some(blocks) = content.as_array() {
+            for b in blocks {
+                if rhoc_str_nonempty(b, "text")
+                    || rhoc_str_nonempty(b, "thinking")
+                    || rhoc_str_nonempty(b, "data")
+                    || b.get("type").and_then(|t| t.as_str()) == Some("tool_use")
+                {
+                    return Some(true);
+                }
+            }
+            return Some(false);
+        }
+        return Some(false);
+    }
+    // Gemini / Vertex：candidates[].content.parts[]
+    if let Some(cands) = v.get("candidates").and_then(|c| c.as_array()) {
+        for cand in cands {
+            let parts = cand
+                .get("content")
+                .and_then(|c| c.get("parts"))
+                .and_then(|p| p.as_array());
+            if let Some(parts) = parts {
+                for part in parts {
+                    if rhoc_str_nonempty(part, "text")
+                        || part.get("inlineData").is_some()
+                        || part.get("inline_data").is_some()
+                        || part.get("functionCall").is_some()
+                        || part.get("function_call").is_some()
+                    {
+                        return Some(true);
+                    }
+                }
+            }
+        }
+        return Some(false);
+    }
+    // 图片输出：data[] / images[] / results[] / artifacts[]
+    for key in ["data", "images", "results", "artifacts"] {
+        if let Some(arr) = v.get(key).and_then(|a| a.as_array()) {
+            for d in arr {
+                if d.is_object() {
+                    if ["url", "b64_json", "image_url", "image"]
+                        .iter()
+                        .any(|f| rhoc_str_nonempty(d, f))
+                    {
+                        return Some(true);
+                    }
+                } else if d.as_str().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+                    return Some(true);
+                }
+            }
+            return Some(false);
+        }
+    }
+    // 顶层 text / output_text
+    for key in ["text", "output_text"] {
+        if let Some(s) = v.get(key).and_then(|s| s.as_str()) {
+            return Some(!s.trim().is_empty());
+        }
+    }
+    // 包裹形态 { code, data: { choices|output|content|candidates } }
+    if let Some(d) = v.get("data") {
+        if d.is_object() && rhoc_output_keys(d) {
+            return rhoc_obj_has_output(d);
+        }
+    }
+    // 流内/整包 error 事件：确定无输出
+    if rhoc_is_error(v) {
+        return Some(false);
+    }
+    // 判定不了
+    None
 }
 
 pub fn extract_usage_json_string(response: &str) -> Option<String> {

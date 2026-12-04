@@ -354,16 +354,15 @@ async fn convert_url_resource(
     moderation: bool,
 ) -> Result<(String, bool), String> {
     let meta_fp = fetch_meta_fingerprint(&state.http_client, url).await;
-    if let Some(aid) =
-        lookup_cached_converted_asset(
-            state,
-            user_id,
-            url,
-            plugin_ns,
-            "relay_convert",
-            meta_fp.as_deref(),
-        )
-            .await
+    if let Some(aid) = lookup_cached_converted_asset(
+        state,
+        user_id,
+        url,
+        plugin_ns,
+        "relay_convert",
+        meta_fp.as_deref(),
+    )
+    .await
     {
         tracing::info!("[AssetConvert] 命中缓存，复用素材: {} -> {}", url, aid);
         return Ok((aid, true));
@@ -815,14 +814,15 @@ async fn insert_asset_record_with_source(
     .await
     .map_err(|e| format!("写入 plugin_assets 失败: {e}"))?;
 
-    let owner: Option<String> = sqlx::query_scalar(&state.db.format_query(
-        "SELECT user_id FROM plugin_assets WHERE asset_id = ? AND plugin_ns = ?",
-    ))
-    .bind(asset_id)
-    .bind(plugin_ns)
-    .fetch_optional(&state.db.pool)
-    .await
-    .map_err(|e| format!("查询 plugin_assets 归属失败: {e}"))?;
+    let owner: Option<String> =
+        sqlx::query_scalar(&state.db.format_query(
+            "SELECT user_id FROM plugin_assets WHERE asset_id = ? AND plugin_ns = ?",
+        ))
+        .bind(asset_id)
+        .bind(plugin_ns)
+        .fetch_optional(&state.db.pool)
+        .await
+        .map_err(|e| format!("查询 plugin_assets 归属失败: {e}"))?;
     match owner.as_deref() {
         Some(owner) if owner == user_id => Ok(()),
         Some(_) => Err(format!("素材 {asset_id} 已属于同一上游下的其他用户")),

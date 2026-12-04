@@ -2651,9 +2651,8 @@ fn build_volcengine_content_body(model: &str, body: &serde_json::Value) -> serde
     }
 
     // ── 任务失效时间默认兜底 ──
-    // 若用户未指定 execution_expires_after，则默认设为 1小时（3600 秒），防止队列任务长时间积压或一直处于排队中
     if result.get("execution_expires_after").is_none() {
-        result["execution_expires_after"] = serde_json::json!(3600);
+        result["execution_expires_after"] = serde_json::json!(172800);
     }
 
     result
@@ -4620,5 +4619,26 @@ fn apply_content_to_prompt(result: &mut serde_json::Value) {
                 result["prompt"] = serde_json::json!(text);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod volcengine_video_default_tests {
+    use super::build_volcengine_content_body;
+    use serde_json::json;
+
+    #[test]
+    fn execution_expiry_defaults_to_48_hours() {
+        let body = build_volcengine_content_body("video-model", &json!({"content": []}));
+        assert_eq!(body["execution_expires_after"], json!(172800));
+    }
+
+    #[test]
+    fn explicit_execution_expiry_is_preserved() {
+        let body = build_volcengine_content_body(
+            "video-model",
+            &json!({"content": [], "execution_expires_after": 3600}),
+        );
+        assert_eq!(body["execution_expires_after"], json!(3600));
     }
 }

@@ -265,6 +265,9 @@ fn compute_cost_raw(
         /// 图片：有图（图生图）倍率，仅 image_resolution 使用
         #[serde(default)]
         pub image_ref_multiplier: Option<f64>,
+        /// 输入侧单价：image_resolution_io 按张、video_seconds_io 按秒
+        #[serde(default)]
+        pub input_rate: f64,
     }
 
     /// 供视频画质（分辨率及帧率阶梯）计费使用的辅助结构体
@@ -393,6 +396,49 @@ fn compute_cost_raw(
                         }
                     }
                 }
+            } else if rule.billing_rule == "image_resolution_io" {
+                // 输入张数 × 输入单价 + 生成张数 × 生成单价，两侧单价取自同一分辨率档位
+                let output_n = features.image_count.map(|c| c.max(1) as f64).unwrap_or(1.0);
+                let input_n = features.image_ref_count.unwrap_or(0).max(0) as f64;
+                let res = features.resolution.as_deref().unwrap_or("1k");
+                let mut input_rate = 0.0;
+                let mut output_rate = rate;
+                detail_desc = format!("分辨率K输入/生成匹配(默认生成单价: {})", rate);
+                if let Ok(tiers) = serde_json::from_str::<Vec<ResolutionTier>>(&rule.pricing_tiers)
+                {
+                    let enabled: Vec<&ResolutionTier> = tiers.iter().filter(|t| t.enabled).collect();
+                    let picked = enabled
+                        .iter()
+                        .copied()
+                        .find(|t| t.resolution.eq_ignore_ascii_case(res))
+                        .or_else(|| {
+                            enabled.iter().copied().max_by(|a, b| {
+                                a.rate.partial_cmp(&b.rate).unwrap_or(std::cmp::Ordering::Equal)
+                            })
+                        });
+                    if let Some(t) = picked {
+                        input_rate = t.input_rate;
+                        output_rate = t.rate;
+                        detail_desc = if t.resolution.eq_ignore_ascii_case(res) {
+                            format!("命中分辨率阶梯 {}", t.resolution)
+                        } else {
+                            format!("分辨率{}未命中,兜底最高阶梯({})", res, t.resolution)
+                        };
+                    }
+                }
+                let cost = (input_n * input_rate + output_n * output_rate) * discount;
+                return (
+                    cost,
+                    format!(
+                        "{} -> (输入:{}张*{:.6} + 生成:{}张*{:.6})*{:.2}倍率",
+                        detail_desc,
+                        input_n as i32,
+                        input_rate,
+                        output_n as i32,
+                        output_rate,
+                        discount
+                    ),
+                );
             } else if rule.billing_rule == "image_size_pixel" {
                 // 按分辨率像素计费：匹配 size 参数（如 1024x1024），支持画质独立定价
                 count = features.image_count.map(|c| c.max(1) as f64).unwrap_or(1.0);
@@ -716,6 +762,67 @@ fn compute_cost_raw(
                         detail_desc,
                         dur,
                         rate,
+                        billable_images,
+                        input_images,
+                        free_images,
+                        image_rate,
+                        discount
+                    ),
+                );
+            } else if rule.billing_rule == "video_seconds_io" {
+                // 生成秒 × 生成秒单价 + 输入参考秒 × 输入秒单价 + 输入图超额（free_image_count，缺省 5）
+                let in_dur = features.video_ref_seconds.unwrap_or(0.0);
+                let res = features.resolution.as_deref();
+                let mut in_rate = 0.0;
+                let mut out_rate = rate;
+                detail_desc = format!("视频秒价(输入/生成)+输入图 默认单价: {}", rate);
+                if let Ok(tiers) = serde_json::from_str::<Vec<ResolutionTier>>(&rule.pricing_tiers)
+                {
+                    let enabled: Vec<&ResolutionTier> = tiers.iter().filter(|t| t.enabled).collect();
+                    let picked = res
+                        .and_then(|r| {
+                            enabled
+                                .iter()
+                                .copied()
+                                .find(|t| t.resolution.eq_ignore_ascii_case(r))
+                        })
+                        .or_else(|| {
+                            enabled.iter().copied().max_by(|a, b| {
+                                a.rate.partial_cmp(&b.rate).unwrap_or(std::cmp::Ordering::Equal)
+                            })
+                        });
+                    if let Some(t) = picked {
+                        in_rate = t.input_rate;
+                        out_rate = t.rate;
+                        let tier_desc = if res.is_some_and(|r| t.resolution.eq_ignore_ascii_case(r)) {
+                            format!("命中分辨率 {}", t.resolution)
+                        } else {
+                            match res {
+                                Some(r) => {
+                                    format!("分辨率{}未命中，兜底最高阶梯({})", r, t.resolution)
+                                }
+                                None => format!("无分辨率，兜底最高阶梯({})", t.resolution),
+                            }
+                        };
+                        detail_desc = format!("视频秒价(输入/生成)+输入图 {}", tier_desc);
+                    }
+                }
+                let free_images = free_image_count_from_ext(&rule.extended_config, 5);
+                let input_images = features.image_ref_count.unwrap_or(0).max(0);
+                let billable_images = (input_images - free_images).max(0);
+                let image_rate = rule.prompt_rate;
+                let total_cost =
+                    (dur * out_rate + in_dur * in_rate + billable_images as f64 * image_rate)
+                        * discount;
+                return (
+                    total_cost,
+                    format!(
+                        "{} -> (生成:{:.2}秒*{} + 输入:{:.2}秒*{} + 输入图超额:{}张(共{}张,免费{}张)*{}元/张)*{:.2}倍率",
+                        detail_desc,
+                        dur,
+                        out_rate,
+                        in_dur,
+                        in_rate,
                         billable_images,
                         input_images,
                         free_images,
@@ -1339,10 +1446,11 @@ fn compute_cost_raw(
                 return (cost, detail);
             }
 
-            // 兜底防线：若有多模态图片输入，但在非多模态分类规则下结算，
-            // 则文本与图片在常规规则下统一合并按输入费率 p_rate 收费，将图片 token 累加回 prompt_tokens
-            let prompt_tokens = if usage.image_tokens > 0 {
-                prompt_tokens + usage.image_tokens
+            // 上游 prompt_tokens 通常已包含图片 token，无条件累加会造成双重计费；
+            // 仅当 prompt 小于 image_tokens（极少数非标上游未计入图片）时才用 image_tokens 兜底
+            let raw_prompt_tokens = prompt_tokens;
+            let prompt_tokens = if usage.image_tokens > prompt_tokens {
+                usage.image_tokens
             } else {
                 prompt_tokens
             };
@@ -1379,18 +1487,49 @@ fn compute_cost_raw(
                 || (rule.claude_cache_read_rate > 0.0 && cached_tokens > 0);
 
             // 上游显式 total_tokens 且 total==prompt+completion → OpenAI 子集语义（回填 total 不算）
-            let is_openai_format =
-                usage.has_total_tokens && usage.total == prompt_tokens + completion_tokens;
+            // 同时接受未加图片兜底前的原值匹配，避免守卫抬高 prompt_tokens 后误判成 Anthropic 语义
+            let is_openai_format = usage.has_total_tokens
+                && (usage.total == prompt_tokens + completion_tokens
+                    || usage.total == raw_prompt_tokens + completion_tokens);
+            if !is_openai_format && cached_tokens > 0 && is_cached_rate_set {
+                tracing::warn!(
+                    prompt_tokens,
+                    raw_prompt_tokens,
+                    cached_tokens,
+                    "计费协议判据失配：缓存可能重复计费"
+                );
+            }
             let cc = features.cache_creation.unwrap_or(0);
+            // 显式缓存创建分档：价 = extended_config 两键 → 统一创建价 → 并入输入价
+            let (cc5_rate, cc1_rate) = cache_creation_tier_rates(rule);
+            let has_cc_rate = cc5_rate > 0.0 || cc1_rate > 0.0;
+            let declared_ttl = features.cache_ttl_declared.as_deref();
+            let (cc5, cc1) = split_by_ttl(
+                cc,
+                usage.cache_creation_5m,
+                usage.cache_creation_1h,
+                declared_ttl,
+            );
+            // chat 写缓存：阶梯档位的 cache_write_rate 优先，其次本次新增的分档价
+            let use_cc_tier_for_write = !is_cache_write_rate_set && has_cc_rate;
+            let (w5, w1) = if cache_write_tokens > 0 && use_cc_tier_for_write {
+                split_by_ttl(
+                    cache_write_tokens,
+                    usage.cache_write_5m,
+                    usage.cache_write_1h,
+                    declared_ttl,
+                )
+            } else {
+                (0, 0)
+            };
 
             let (cost, detail_str) = if is_claude {
                 // Claude：创建/读取独立计价；OpenAI 包装含缓存时拆分，Anthropic 原生不拆
-                let effective_prompt = if is_openai_format && prompt_tokens >= cc + cached_tokens {
+                let mut effective_prompt = if is_openai_format && prompt_tokens >= cc + cached_tokens {
                     prompt_tokens - cc - cached_tokens
                 } else {
                     prompt_tokens
                 };
-                let cc_rate = rule.claude_cache_creation_rate;
                 let cr_rate = if rule.claude_cache_read_rate > 0.0 {
                     rule.claude_cache_read_rate
                 } else if is_cached_rate_set {
@@ -1398,11 +1537,15 @@ fn compute_cost_raw(
                 } else {
                     p_rate
                 };
-                let creation = if cc > 0 && cc_rate > 0.0 {
-                    cc as f64 * cc_rate
+                let creation = if cc > 0 && has_cc_rate {
+                    cc5 as f64 * cc5_rate + cc1 as f64 * cc1_rate
                 } else {
                     0.0
                 };
+                // 未配任何创建价：创建量并入输入价（原行为是整段不计费，属漏收）
+                if cc > 0 && !has_cc_rate {
+                    effective_prompt += cc;
+                }
                 let read = if cached_tokens > 0 {
                     cached_tokens as f64 * cr_rate
                 } else {
@@ -1413,18 +1556,64 @@ fn compute_cost_raw(
                     + creation
                     + read)
                     / 1_000_000.0;
-                let d = format!(
-                    "{} -> ({}P*{} + {}C*{} + {}创建@{} + {}读取@{})/1M",
-                    detail_desc,
-                    effective_prompt,
-                    p_rate,
-                    completion_tokens,
-                    c_rate,
-                    cc,
-                    cc_rate,
-                    cached_tokens,
-                    cr_rate
-                );
+                let d = if cc > 0 && !has_cc_rate {
+                    format!(
+                        "{} -> ({}P*{} + {}C*{} + {}读取@{})/1M [含{}创建·未配创建价·按输入价]",
+                        detail_desc,
+                        effective_prompt,
+                        p_rate,
+                        completion_tokens,
+                        c_rate,
+                        cached_tokens,
+                        cr_rate,
+                        cc
+                    )
+                } else if cc5 > 0 && cc1 > 0 {
+                    format!(
+                        "{} -> ({}P*{} + {}C*{} + {}创建@{}(5m) + {}创建@{}(1h) + {}读取@{})/1M",
+                        detail_desc,
+                        effective_prompt,
+                        p_rate,
+                        completion_tokens,
+                        c_rate,
+                        cc5,
+                        cc5_rate,
+                        cc1,
+                        cc1_rate,
+                        cached_tokens,
+                        cr_rate
+                    )
+                } else if cc1 > 0 {
+                    format!(
+                        "{} -> ({}P*{} + {}C*{} + {}创建@{}(1h) + {}读取@{})/1M",
+                        detail_desc,
+                        effective_prompt,
+                        p_rate,
+                        completion_tokens,
+                        c_rate,
+                        cc1,
+                        cc1_rate,
+                        cached_tokens,
+                        cr_rate
+                    )
+                } else {
+                    format!(
+                        "{} -> ({}P*{} + {}C*{} + {}创建@{} + {}读取@{})/1M",
+                        detail_desc,
+                        effective_prompt,
+                        p_rate,
+                        completion_tokens,
+                        c_rate,
+                        cc,
+                        if has_cc_rate {
+                            cc5_rate
+                        } else {
+                            rule.claude_cache_creation_rate
+                        },
+                        cached_tokens,
+                        cr_rate
+                    )
+                };
                 (cost_raw, d)
             } else {
                 let (effective_prompt, bill_cache, bill_write) = split_prompt_subsets(
@@ -1432,14 +1621,19 @@ fn compute_cost_raw(
                     cached_tokens,
                     cache_write_tokens,
                     is_cached_rate_set,
-                    is_cache_write_rate_set,
+                    is_cache_write_rate_set || use_cc_tier_for_write,
                     is_openai_format,
                 );
 
+                let write_cost = if is_cache_write_rate_set {
+                    bill_write as f64 * cache_write_r
+                } else {
+                    w5 as f64 * cc5_rate + w1 as f64 * cc1_rate
+                };
                 let cost_raw = (effective_prompt as f64 * p_rate
                     + completion_tokens as f64 * c_rate
                     + bill_cache as f64 * cached_r
-                    + bill_write as f64 * cache_write_r)
+                    + write_cost)
                     / 1_000_000.0;
 
                 let mut d = format!(
@@ -1450,7 +1644,18 @@ fn compute_cost_raw(
                     d.push_str(&format!(" + {:.0}读*{}", bill_cache, cached_r));
                 }
                 if bill_write > 0 {
-                    d.push_str(&format!(" + {:.0}写*{}", bill_write, cache_write_r));
+                    if w5 > 0 && w1 > 0 {
+                        d.push_str(&format!(
+                            " + {}写*{}(5m) + {}写*{}(1h)",
+                            w5, cc5_rate, w1, cc1_rate
+                        ));
+                    } else if w1 > 0 {
+                        d.push_str(&format!(" + {}写*{}(1h)", w1, cc1_rate));
+                    } else if is_cache_write_rate_set {
+                        d.push_str(&format!(" + {:.0}写*{}", bill_write, cache_write_r));
+                    } else {
+                        d.push_str(&format!(" + {:.0}写*{}", bill_write, cc5_rate));
+                    }
                 }
                 d.push_str(")/1M");
                 if cached_tokens > 0 && bill_cache == 0 {
@@ -1494,6 +1699,45 @@ fn split_prompt_subsets(
             bill_c,
             bill_w,
         )
+    }
+}
+
+/// 显式缓存创建分档费率（元/1M）：`extended_config.cache_creation_5m_rate` / `_1h_rate`，
+/// 单档缺省回落到统一创建价 `claude_cache_creation_rate`（现网 8 条规则走这条，行为不变）
+fn cache_creation_tier_rates(rule: &crate::models::BillingRule) -> (f64, f64) {
+    let mut r5 = 0.0;
+    let mut r1 = 0.0;
+    if let Ok(ext) = serde_json::from_str::<serde_json::Value>(&rule.extended_config) {
+        r5 = ext
+            .get("cache_creation_5m_rate")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        r1 = ext
+            .get("cache_creation_1h_rate")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+    }
+    if r5 <= 0.0 {
+        r5 = rule.claude_cache_creation_rate;
+    }
+    if r1 <= 0.0 {
+        r1 = rule.claude_cache_creation_rate;
+    }
+    (r5.max(0.0), r1.max(0.0))
+}
+
+/// 创建量分档：上游给了 TTL 明细按明细；只有合并值时按请求声明的 ttl 定档，缺省 5m
+fn split_by_ttl(total: i32, detail_5m: i32, detail_1h: i32, ttl: Option<&str>) -> (i32, i32) {
+    if total <= 0 {
+        return (0, 0);
+    }
+    if detail_5m + detail_1h >= total {
+        return (detail_5m.min(total), detail_1h.min(total));
+    }
+    if ttl == Some("1h") {
+        (0, total)
+    } else {
+        (total, 0)
     }
 }
 
@@ -1594,4 +1838,660 @@ fn normalize_pixel_size(size: &str) -> String {
         }
     }
     String::new()
+}
+
+#[cfg(test)]
+mod billing_hotfix_tests {
+    use crate::models::BillingRule;
+    use crate::relay::usage_extractor::{ExtractedFeatures, UsageTokens};
+    use serde_json::json;
+
+    fn rule(prompt_rate: f64, completion_rate: f64, cached_rate: f64) -> BillingRule {
+        serde_json::from_value(json!({
+            "id": 91, "name": "hotfix_rule", "billing_type": "tokens",
+            "prompt_rate": prompt_rate, "completion_rate": completion_rate, "cached_rate": cached_rate,
+            "claude_cache_creation_rate": 0.0, "claude_cache_read_rate": 0.0,
+            "fixed_rate": 0.0, "duration_rate": 0.0, "billing_rule": "standard",
+            "pricing_tiers": "[]", "extended_config": "{}",
+            "is_active": 1, "is_system": 0, "pid": "p_hotfix", "pricing_type": "tokens",
+            "sort_order": 0, "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+            "applied_multiplier": 1.0,
+        }))
+        .expect("构造 BillingRule 失败")
+    }
+
+    /// 线上真实错计行 id=721603：prompt 已含 18395 图片 token，旧代码会再加一次
+    #[test]
+    fn image_tokens_are_not_added_again() {
+        let u = UsageTokens {
+            prompt: 680772, completion: 769, cached: 678912,
+            image_tokens: 18395, total: 681541, has_total_tokens: true,
+            ..Default::default()
+        };
+        let (cost, detail) = super::compute_cost_raw(
+            None, Some(&rule(12.0, 36.0, 1.5)), &u, 0.66, &ExtractedFeatures::default());
+        assert!(detail.contains("1860入*12"), "detail = {}", detail);
+        assert!(!detail.contains("699167"), "仍发生图片重复相加：{}", detail);
+        let expect = (1860.0 * 12.0 + 769.0 * 36.0 + 678912.0 * 1.5) / 1_000_000.0 * 0.66;
+        assert!((cost - expect).abs() < 1e-5, "cost={} expect={}", cost, expect);
+    }
+
+    /// Anthropic 语义不得受影响（线上真实行 id=777397）
+    #[test]
+    fn anthropic_claude_billing_unchanged() {
+        let mut r = rule(27.12, 135.6, 0.0);
+        r.claude_cache_read_rate = 1.36;
+        r.claude_cache_creation_rate = 33.9;
+        let u = UsageTokens {
+            prompt: 2, completion: 616, cached: 58342, cache_creation: 352,
+            ..Default::default()
+        };
+        let f = ExtractedFeatures { cache_creation: Some(352), ..Default::default() };
+        let (cost, detail) = super::compute_cost_raw(None, Some(&r), &u, 1.0, &f);
+        assert!(detail.contains("58342读取"), "detail = {}", detail);
+        let expect = (2.0 * 27.12 + 616.0 * 135.6 + 352.0 * 33.9 + 58342.0 * 1.36) / 1_000_000.0;
+        assert!((cost - expect).abs() < 1e-5, "cost={} expect={}", cost, expect);
+    }
+
+    /// 非标上游：prompt 未含图片，守卫补差后仍须判为 OpenAI 子集
+    #[test]
+    fn nonstandard_upstream_keeps_openai_format() {
+        let u = UsageTokens {
+            prompt: 100, completion: 10, image_tokens: 5000,
+            total: 110, has_total_tokens: true, ..Default::default()
+        };
+        let (cost, detail) = super::compute_cost_raw(
+            None, Some(&rule(12.0, 36.0, 0.0)), &u, 1.0, &ExtractedFeatures::default());
+        assert!(detail.contains("5000入*12"), "detail = {}", detail);
+        let expect = (5000.0 * 12.0 + 10.0 * 36.0) / 1_000_000.0;
+        assert!((cost - expect).abs() < 1e-6, "cost={} expect={}", cost, expect);
+    }
+
+    /// 无图无缓存普通行不得受影响
+    #[test]
+    fn plain_row_unaffected() {
+        let u = UsageTokens {
+            prompt: 1057, completion: 22, total: 1079, has_total_tokens: true,
+            ..Default::default()
+        };
+        let (_, detail) = super::compute_cost_raw(
+            None, Some(&rule(27.12, 135.6, 0.0)), &u, 1.0, &ExtractedFeatures::default());
+        assert!(detail.contains("1057入*27.12"), "detail = {}", detail);
+    }
+}
+
+#[cfg(test)]
+mod billing_io_tests {
+    use crate::models::BillingRule;
+    use crate::relay::usage_extractor::{extract_request_features, ExtractedFeatures, UsageTokens};
+    use serde_json::json;
+
+    fn rule(billing_type: &str, billing_rule: &str, tiers: serde_json::Value, ext: serde_json::Value) -> BillingRule {
+        serde_json::from_value(json!({
+            "id": 92, "name": "io_rule", "billing_type": billing_type,
+            "prompt_rate": 0.2, "completion_rate": 0.0, "cached_rate": 0.0,
+            "claude_cache_creation_rate": 0.0, "claude_cache_read_rate": 0.0,
+            "fixed_rate": 0.0, "duration_rate": 0.5, "billing_rule": billing_rule,
+            "pricing_tiers": tiers.to_string(), "extended_config": ext.to_string(),
+            "is_active": 1, "is_system": 0, "pid": "p_io", "pricing_type": "custom",
+            "sort_order": 0, "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+            "applied_multiplier": 1.0,
+        }))
+        .expect("构造 BillingRule 失败")
+    }
+
+    fn cost(r: &BillingRule, f: &ExtractedFeatures, discount: f64) -> (f64, String) {
+        super::compute_cost(None, Some(r), &UsageTokens::default(), discount, f)
+    }
+
+    fn close(got: f64, want: f64) {
+        assert!((got - want).abs() < 1e-6, "cost={} want={}", got, want);
+    }
+
+    #[test]
+    fn image_io_charges_input_and_output_separately() {
+        let r = rule("requests", "image_resolution_io",
+            json!([{ "resolution": "2k", "input_rate": 0.1, "rate": 0.3, "enabled": true }]), json!({}));
+        let f = ExtractedFeatures {
+            image_count: Some(2), image_ref_count: Some(3), resolution: Some("2k".into()),
+            ..Default::default()
+        };
+        let (c, d) = cost(&r, &f, 0.5);
+        close(c, (3.0 * 0.1 + 2.0 * 0.3) * 0.5);
+        assert!(d.contains("输入:3张"), "detail = {}", d);
+        assert!(d.contains("生成:2张"), "detail = {}", d);
+    }
+
+    #[test]
+    fn image_io_unmatched_resolution_uses_highest_tier() {
+        let r = rule("requests", "image_resolution_io", json!([
+            { "resolution": "1k", "input_rate": 0.05, "rate": 0.1, "enabled": true },
+            { "resolution": "2k", "input_rate": 0.1, "rate": 0.3, "enabled": true },
+        ]), json!({}));
+        let f = ExtractedFeatures {
+            image_count: Some(1), image_ref_count: Some(2), resolution: Some("8k".into()),
+            ..Default::default()
+        };
+        let (c, d) = cost(&r, &f, 1.0);
+        close(c, 2.0 * 0.1 + 1.0 * 0.3);
+        assert!(d.contains("兜底最高阶梯(2k)"), "detail = {}", d);
+    }
+
+    #[test]
+    fn image_io_tier_without_input_rate_defaults_to_zero() {
+        let r = rule("requests", "image_resolution_io",
+            json!([{ "resolution": "2k", "rate": 0.3, "enabled": true }]), json!({}));
+        let f = ExtractedFeatures {
+            image_count: Some(2), image_ref_count: Some(3), resolution: Some("2k".into()),
+            ..Default::default()
+        };
+        close(cost(&r, &f, 1.0).0, 2.0 * 0.3);
+    }
+
+    #[test]
+    fn video_io_splits_input_and_output_seconds_plus_extra_images() {
+        let r = rule("duration", "video_seconds_io",
+            json!([{ "resolution": "2k", "input_rate": 0.15, "rate": 0.8, "enabled": true }]),
+            json!({ "free_image_count": 5 }));
+        let f = ExtractedFeatures {
+            duration_seconds: Some(10.0), video_ref_seconds: Some(4.0),
+            image_ref_count: Some(7), resolution: Some("2k".into()),
+            ..Default::default()
+        };
+        let (c, d) = cost(&r, &f, 1.0);
+        close(c, 10.0 * 0.8 + 4.0 * 0.15 + 2.0 * 0.2);
+        assert!(d.contains("输入:4.00秒"), "detail = {}", d);
+        assert!(d.contains("输入图超额:2张(共7张,免费5张)"), "detail = {}", d);
+    }
+
+    /// 第一步不引入网络探测：上游没回输入秒时输入侧按 0 计，不得凭空收费
+    #[test]
+    fn video_io_without_upstream_input_seconds_charges_zero_input() {
+        let r = rule("duration", "video_seconds_io",
+            json!([{ "resolution": "2k", "input_rate": 0.15, "rate": 0.8, "enabled": true }]),
+            json!({ "free_image_count": 5 }));
+        let f = ExtractedFeatures {
+            duration_seconds: Some(10.0), resolution: Some("2k".into()),
+            ..Default::default()
+        };
+        close(cost(&r, &f, 1.0).0, 10.0 * 0.8);
+    }
+
+    #[test]
+    fn video_io_images_within_free_count_are_not_billed() {
+        let r = rule("duration", "video_seconds_io",
+            json!([{ "resolution": "2k", "input_rate": 0.15, "rate": 0.8, "enabled": true }]),
+            json!({ "free_image_count": 5 }));
+        let f = ExtractedFeatures {
+            duration_seconds: Some(10.0), image_ref_count: Some(3), resolution: Some("2k".into()),
+            ..Default::default()
+        };
+        close(cost(&r, &f, 1.0).0, 10.0 * 0.8);
+    }
+
+    #[test]
+    fn video_io_skips_disabled_tiers() {
+        let r = rule("duration", "video_seconds_io", json!([
+            { "resolution": "4k", "input_rate": 0.5, "rate": 2.0, "enabled": false },
+            { "resolution": "2k", "input_rate": 0.15, "rate": 0.8, "enabled": true },
+        ]), json!({}));
+        let f = ExtractedFeatures {
+            duration_seconds: Some(10.0), video_ref_seconds: Some(4.0), resolution: Some("2k".into()),
+            ..Default::default()
+        };
+        close(cost(&r, &f, 1.0).0, 10.0 * 0.8 + 4.0 * 0.15);
+    }
+
+    // ---- 存量回归：新字段不得改变任何既有模式的金额 ----
+
+    #[test]
+    fn legacy_image_resolution_ignores_input_rate() {
+        let r = rule("requests", "image_resolution",
+            json!([{ "resolution": "2k", "input_rate": 0.1, "rate": 0.3, "enabled": true }]), json!({}));
+        let f = ExtractedFeatures {
+            image_count: Some(2), image_ref_count: Some(3), resolution: Some("2k".into()),
+            ..Default::default()
+        };
+        close(cost(&r, &f, 0.5).0, 2.0 * 0.3 * 0.5);
+    }
+
+    #[test]
+    fn legacy_minimax_h3_ignores_input_side() {
+        let r = rule("duration", "minimax_h3",
+            json!([{ "resolution": "2k", "input_rate": 0.15, "rate": 0.8, "enabled": true }]),
+            json!({ "free_image_count": 5 }));
+        let f = ExtractedFeatures {
+            duration_seconds: Some(10.0), video_ref_seconds: Some(4.0),
+            image_ref_count: Some(7), resolution: Some("2k".into()),
+            ..Default::default()
+        };
+        close(cost(&r, &f, 1.0).0, 10.0 * 0.8 + 2.0 * 0.2);
+    }
+
+    #[test]
+    fn legacy_standard_duration_ignores_video_ref_seconds() {
+        let r = rule("duration", "standard", json!([]), json!({}));
+        let f = ExtractedFeatures {
+            duration_seconds: Some(10.0), video_ref_seconds: Some(4.0),
+            ..Default::default()
+        };
+        close(cost(&r, &f, 1.0).0, 10.0 * 0.5);
+    }
+
+    // ---- 取数侧 ----
+
+    #[test]
+    fn video_ref_seconds_read_from_all_usage_aliases() {
+        for key in ["input_video_duration", "input_seconds", "InputSeconds"] {
+            let mut u = serde_json::Map::new();
+            u.insert(key.to_string(), json!(4.5));
+            let f = extract_request_features(&json!({ "usage": u }));
+            assert_eq!(f.video_ref_seconds, Some(4.5), "key={}", key);
+        }
+        let f = extract_request_features(&json!({ "task": { "usage": { "input_seconds": "3.5" } } }));
+        assert_eq!(f.video_ref_seconds, Some(3.5));
+    }
+
+    #[test]
+    fn video_ref_seconds_rejects_non_positive_and_missing() {
+        for v in [json!(0), json!(-1), json!(null), json!("abc")] {
+            let f = extract_request_features(&json!({ "usage": { "input_seconds": v } }));
+            assert_eq!(f.video_ref_seconds, None, "v={}", v);
+        }
+        assert_eq!(extract_request_features(&json!({})).video_ref_seconds, None);
+    }
+
+    #[test]
+    fn settlement_usage_overrides_video_ref_seconds() {
+        let mut f = ExtractedFeatures { video_ref_seconds: Some(1.0), ..Default::default() };
+        f.merge(extract_request_features(&json!({ "usage": { "input_video_duration": 7.0 } })));
+        assert_eq!(f.video_ref_seconds, Some(7.0));
+    }
+}
+
+
+#[cfg(test)]
+mod cache_creation_tier_tests {
+    use crate::models::BillingRule;
+    use crate::relay::usage_extractor::{
+        extract_request_features, parse_usage, ExtractedFeatures, UsageTokens,
+    };
+    use serde_json::json;
+
+    /// qwen4-max 规则 87 的真实费率：入 10 / 出 30 / 命中 0.5
+    fn rule(ext: serde_json::Value, unified: f64) -> BillingRule {
+        serde_json::from_value(json!({
+            "id": 87, "name": "qwen4-max计费", "billing_type": "tokens",
+            "prompt_rate": 10.0, "completion_rate": 30.0, "cached_rate": 0.5,
+            "claude_cache_creation_rate": unified, "claude_cache_read_rate": 0.0,
+            "fixed_rate": 0.0, "duration_rate": 0.0, "billing_rule": "standard",
+            "pricing_tiers": "[]", "extended_config": ext.to_string(),
+            "is_active": 1, "is_system": 0, "pid": "p87", "pricing_type": "custom",
+            "sort_order": 0, "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+            "applied_multiplier": 1.0,
+        }))
+        .expect("构造 BillingRule 失败")
+    }
+
+    fn tier_ext() -> serde_json::Value {
+        json!({ "cache_creation_5m_rate": 12.5, "cache_creation_1h_rate": 20.0 })
+    }
+
+    fn calc(r: &BillingRule, u: &UsageTokens, f: &ExtractedFeatures) -> (f64, String) {
+        super::compute_cost_raw(None, Some(r), u, 1.0, f)
+    }
+
+    fn close(got: f64, want: f64) {
+        assert!((got - want).abs() < 1e-9, "cost={} want={}", got, want);
+    }
+
+    /// 形状 A：上游给原生嵌套 TTL 明细 ⇒ 两档各按各价
+    #[test]
+    fn nested_ttl_detail_splits_two_tiers() {
+        let r = rule(tier_ext(), 0.0);
+        let u = UsageTokens {
+            prompt: 13,
+            completion: 657,
+            cache_creation: 2039,
+            cache_creation_5m: 1039,
+            cache_creation_1h: 1000,
+            ..Default::default()
+        };
+        let f = ExtractedFeatures {
+            cache_creation: Some(2039),
+            cache_creation_5m: Some(1039),
+            cache_creation_1h: Some(1000),
+            ..Default::default()
+        };
+        let (c, d) = calc(&r, &u, &f);
+        close(c, (13.0 * 10.0 + 657.0 * 30.0 + 1039.0 * 12.5 + 1000.0 * 20.0) / 1e6);
+        assert!(
+            d.contains("1039创建@12.5(5m)") && d.contains("1000创建@20(1h)"),
+            "detail = {}",
+            d
+        );
+    }
+
+    /// 第 2 档：上游只回合并值，请求声明 ttl=1h ⇒ 全按 20
+    #[test]
+    fn merged_value_uses_request_ttl_1h() {
+        let r = rule(tier_ext(), 0.0);
+        let u = UsageTokens {
+            prompt: 13,
+            completion: 657,
+            cache_creation: 1039,
+            ..Default::default()
+        };
+        let f = ExtractedFeatures {
+            cache_creation: Some(1039),
+            cache_ttl_declared: Some("1h".into()),
+            ..Default::default()
+        };
+        let (c, d) = calc(&r, &u, &f);
+        close(c, (13.0 * 10.0 + 657.0 * 30.0 + 1039.0 * 20.0) / 1e6);
+        assert!(d.contains("1039创建@20(1h)"), "detail = {}", d);
+    }
+
+    /// 第 3 档：合并值且请求没声明 ⇒ 缺省 5m（已拍口径：按 12.5）
+    #[test]
+    fn merged_value_without_marker_defaults_to_5m() {
+        let r = rule(tier_ext(), 0.0);
+        let u = UsageTokens {
+            prompt: 13,
+            completion: 657,
+            cache_creation: 1039,
+            ..Default::default()
+        };
+        let f = ExtractedFeatures {
+            cache_creation: Some(1039),
+            ..Default::default()
+        };
+        let (c, d) = calc(&r, &u, &f);
+        close(c, (13.0 * 10.0 + 657.0 * 30.0 + 1039.0 * 12.5) / 1e6);
+        assert!(d.contains("1039创建@12.5"), "detail = {}", d);
+    }
+
+    /// 现网 8 条统一创建价：未配分档时金额与文案逐字不变
+    #[test]
+    fn unified_rate_keeps_legacy_amount_and_text() {
+        let r = rule(json!({}), 33.9);
+        let u = UsageTokens {
+            prompt: 2,
+            completion: 616,
+            cached: 58342,
+            cache_creation: 352,
+            ..Default::default()
+        };
+        let f = ExtractedFeatures {
+            cache_creation: Some(352),
+            ..Default::default()
+        };
+        let (c, d) = calc(&r, &u, &f);
+        close(
+            c,
+            (2.0 * 10.0 + 616.0 * 30.0 + 352.0 * 33.9 + 58342.0 * 0.5) / 1e6,
+        );
+        assert!(d.contains("352创建@33.9"), "detail = {}", d);
+        assert!(!d.contains("(5m)"), "detail = {}", d);
+        assert!(!d.contains("未配创建价"), "detail = {}", d);
+    }
+
+    /// 分档与统一价同时存在：分档生效
+    #[test]
+    fn tier_rate_wins_over_unified() {
+        let r = rule(tier_ext(), 33.9);
+        let u = UsageTokens {
+            prompt: 13,
+            completion: 657,
+            cache_creation: 1039,
+            ..Default::default()
+        };
+        let f = ExtractedFeatures {
+            cache_creation: Some(1039),
+            ..Default::default()
+        };
+        let (c, _) = calc(&r, &u, &f);
+        close(c, (13.0 * 10.0 + 657.0 * 30.0 + 1039.0 * 12.5) / 1e6);
+    }
+
+    /// 回落链末档：创建量并入输入价并打标记（原来整段不计费）
+    #[test]
+    fn no_creation_rate_folds_into_input_price() {
+        let r = rule(json!({}), 0.0);
+        let u = UsageTokens {
+            prompt: 13,
+            completion: 657,
+            cache_creation: 1039,
+            ..Default::default()
+        };
+        let f = ExtractedFeatures {
+            cache_creation: Some(1039),
+            ..Default::default()
+        };
+        let (c, d) = calc(&r, &u, &f);
+        close(c, (1052.0 * 10.0 + 657.0 * 30.0) / 1e6);
+        assert!(
+            d.contains("[含1039创建·未配创建价·按输入价]"),
+            "detail = {}",
+            d
+        );
+        assert!(!d.contains("创建@"), "detail = {}", d);
+    }
+
+    /// 护栏：请求声明了 ttl 但 usage 创建量为 0 ⇒ 与不带标记的请求逐分相同、文案相同
+    #[test]
+    fn marker_without_creation_tokens_charges_nothing_extra() {
+        let r = rule(tier_ext(), 0.0);
+        let u = UsageTokens {
+            prompt: 1000,
+            completion: 100,
+            cached: 1000,
+            total: 1100,
+            has_total_tokens: true,
+            ..Default::default()
+        };
+        let plain = ExtractedFeatures::default();
+        let declared = ExtractedFeatures {
+            cache_ttl_declared: Some("1h".into()),
+            ..Default::default()
+        };
+        let (c1, d1) = calc(&r, &u, &plain);
+        let (c2, d2) = calc(&r, &u, &declared);
+        assert_eq!(c1, c2, "cost 被请求标记改变了");
+        assert_eq!(d1, d2, "detail 被请求标记改变了");
+    }
+
+    /// chat 路径：配了分档价才把写量从 prompt 拆出来按 12.5 收
+    #[test]
+    fn chat_write_priced_by_tier_when_configured() {
+        let r = rule(tier_ext(), 0.0);
+        let u = UsageTokens {
+            prompt: 1052,
+            completion: 256,
+            total: 1308,
+            has_total_tokens: true,
+            cache_write: 1039,
+            ..Default::default()
+        };
+        let (c, d) = calc(&r, &u, &ExtractedFeatures::default());
+        close(c, ((1052.0 - 1039.0) * 10.0 + 256.0 * 30.0 + 1039.0 * 12.5) / 1e6);
+        assert!(d.contains("1039写*12.5"), "detail = {}", d);
+    }
+
+    /// chat 路径未配创建价：维持现状（写量留在输入价）
+    #[test]
+    fn chat_write_keeps_input_price_when_unconfigured() {
+        let r = rule(json!({}), 0.0);
+        let u = UsageTokens {
+            prompt: 1052,
+            completion: 256,
+            total: 1308,
+            has_total_tokens: true,
+            cache_write: 1039,
+            ..Default::default()
+        };
+        let (c, d) = calc(&r, &u, &ExtractedFeatures::default());
+        close(c, (1052.0 * 10.0 + 256.0 * 30.0) / 1e6);
+        assert!(d.contains("[含1039写·按输入价]"), "detail = {}", d);
+    }
+
+    /// 形状 D：chat 的 cache_creation 明细按 TTL 拆两档计价
+    #[test]
+    fn chat_write_detail_splits_by_ttl() {
+        let r = rule(tier_ext(), 0.0);
+        let u = parse_usage(
+            r#"{"usage":{"prompt_tokens":1052,"completion_tokens":256,"total_tokens":1308,
+                 "prompt_tokens_details":{"cache_write_tokens":1039,
+                 "cache_creation":{"ephemeral_5m_input_tokens":39,"ephemeral_1h_input_tokens":1000}}}}"#,
+        );
+        assert_eq!(u.cache_write_5m, 39);
+        assert_eq!(u.cache_write_1h, 1000);
+        let (c, d) = calc(&r, &u, &ExtractedFeatures::default());
+        close(
+            c,
+            ((1052.0 - 1039.0) * 10.0 + 256.0 * 30.0 + 39.0 * 12.5 + 1000.0 * 20.0) / 1e6,
+        );
+        assert!(
+            d.contains("39写*12.5(5m)") && d.contains("1000写*20(1h)"),
+            "detail = {}",
+            d
+        );
+    }
+
+    /// 阶梯已配 cache_write_rate 时优先于新增分档价
+    #[test]
+    fn tiered_write_rate_beats_extended_tiers() {
+        let mut r = rule(tier_ext(), 0.0);
+        r.billing_rule = "tiered".to_string();
+        r.pricing_tiers =
+            r#"[{"max_prompt_tokens":1024,"prompt_rate":10.0,"completion_rate":30.0,"cached_rate":0.0,"cache_write_rate":8.0,"enabled":true}]"#
+                .to_string();
+        let u = UsageTokens {
+            prompt: 1052,
+            completion: 256,
+            total: 1308,
+            has_total_tokens: true,
+            cache_write: 1039,
+            ..Default::default()
+        };
+        let (c, d) = calc(&r, &u, &ExtractedFeatures::default());
+        close(c, ((1052.0 - 1039.0) * 10.0 + 256.0 * 30.0 + 1039.0 * 8.0) / 1e6);
+        assert!(d.contains("1039写*8"), "detail = {}", d);
+    }
+
+    /// 请求侧 cache_control 解析：混用取低档 5m、只有 1h 记 1h、无标记 None
+    #[test]
+    fn request_marker_ttl_parsed() {
+        let mixed = json!({
+            "system": [{"type": "text", "text": "s", "cache_control": {"type": "ephemeral"}}],
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "m", "cache_control": {"type": "ephemeral", "ttl": "1h"}}
+            ]}]
+        });
+        assert_eq!(
+            extract_request_features(&mixed).cache_ttl_declared.as_deref(),
+            Some("5m")
+        );
+        let only_1h = json!({"messages": [{"role": "user", "content": [
+            {"type": "text", "text": "m", "cache_control": {"type": "ephemeral", "ttl": "1h"}}
+        ]}]});
+        assert_eq!(
+            extract_request_features(&only_1h).cache_ttl_declared.as_deref(),
+            Some("1h")
+        );
+        let none = json!({"messages": [{"role": "user", "content": "hi"}]});
+        assert_eq!(extract_request_features(&none).cache_ttl_declared, None);
+    }
+
+    /// 响应体 merge 不得把请求侧声明的 ttl 冲掉
+    #[test]
+    fn merge_keeps_request_ttl() {
+        let mut f = extract_request_features(&json!({"messages": [{"role": "user", "content": [
+            {"type": "text", "text": "m", "cache_control": {"type": "ephemeral", "ttl": "1h"}}
+        ]}]}));
+        // 上游回显请求体时也带 cache_control（另一档）：请求侧声明必须保留，不被响应侧冲掉
+        f.merge(extract_request_features(&json!({"messages": [{"role": "user", "content": [
+            {"type": "text", "text": "echo", "cache_control": {"type": "ephemeral", "ttl": "5m"}}
+        ]}]})));
+        assert_eq!(f.cache_ttl_declared.as_deref(), Some("1h"));
+    }
+
+    /// 形状 A/B 的 usage 拆分（含扁平 APImart 命名）
+    #[test]
+    fn usage_shapes_split() {
+        let nested = parse_usage(
+            r#"{"usage":{"input_tokens":10,"cache_creation":{"ephemeral_5m_input_tokens":100,"ephemeral_1h_input_tokens":40}}}"#,
+        );
+        assert_eq!(
+            (
+                nested.cache_creation_5m,
+                nested.cache_creation_1h,
+                nested.cache_creation
+            ),
+            (100, 40, 140)
+        );
+        let flat = parse_usage(
+            r#"{"usage":{"input_tokens":10,"claude_cache_creation_5_m_tokens":60,"claude_cache_creation_1_h_tokens":40}}"#,
+        );
+        assert_eq!(
+            (flat.cache_creation_5m, flat.cache_creation_1h, flat.cache_creation),
+            (60, 40, 100)
+        );
+        let merged = parse_usage(r#"{"usage":{"input_tokens":10,"cache_creation_input_tokens":352}}"#);
+        assert_eq!(
+            (
+                merged.cache_creation_5m,
+                merged.cache_creation_1h,
+                merged.cache_creation
+            ),
+            (0, 0, 352)
+        );
+    }
+}
+
+#[cfg(test)]
+mod billing_prod_replay_tests {
+    use super::*;
+    use crate::relay::usage_extractor::{ExtractedFeatures, UsageTokens};
+    use serde_json::Value;
+
+    const FIXTURES: &str = r#"[{"log_id": 4377831, "model": "deepseek-v4.1-flash-1017", "billing_rule": "standard", "rule": {"id": 47, "name": "DeepSeek-V4.1-Flash计费", "billing_type": "tokens", "prompt_rate": 2, "completion_rate": 8, "cached_rate": 0.04, "claude_cache_creation_rate": 0, "claude_cache_read_rate": 0, "fixed_rate": 0, "duration_rate": 0, "billing_rule": "standard", "pricing_tiers": "[]", "extended_config": "{\"enable_time_multipliers\":true,\"time_multipliers\":[{\"end\":\"09:00\",\"multiplier\":0.5,\"start\":\"00:00\"},{\"end\":\"14:00\",\"multiplier\":0.5,\"start\":\"12:00\"},{\"end\":\"23:59\",\"multiplier\":0.5,\"start\":\"18:00\"}],\"web_search_rate\":30}", "is_active": 1, "is_system": 0, "pid": "69969", "pricing_type": "custom", "sort_order": 0, "created_at": "2026-09-15T10:08:16.106598+08:00", "updated_at": "2026-10-24T23:04:27.39509+08:00"}, "usage": {"prompt": 33773, "completion": 69, "cached": 33536, "total": 33842, "has_total_tokens": true, "image_tokens": 0}, "features": {"has_video": false, "has_audio": false, "has_image_ref": false, "duration_seconds": null, "resolution": null, "image_count": null, "service_tier": null, "prompt_extend": false, "mode": null, "sound": null, "cache_creation": null, "image_ref_count": null, "size": null, "quality": null, "text_characters": null, "fps": null, "version": null, "web_search": null, "time_multiplier": 0.5}, "discount": 0.6, "expect_cost": 0.00071}, {"log_id": 4377828, "model": "deepseek-v4.1-flash-1017", "billing_rule": "standard", "rule": {"id": 47, "name": "DeepSeek-V4.1-Flash计费", "billing_type": "tokens", "prompt_rate": 2, "completion_rate": 8, "cached_rate": 0.04, "claude_cache_creation_rate": 0, "claude_cache_read_rate": 0, "fixed_rate": 0, "duration_rate": 0, "billing_rule": "standard", "pricing_tiers": "[]", "extended_config": "{\"enable_time_multipliers\":true,\"time_multipliers\":[{\"end\":\"09:00\",\"multiplier\":0.5,\"start\":\"00:00\"},{\"end\":\"14:00\",\"multiplier\":0.5,\"start\":\"12:00\"},{\"end\":\"23:59\",\"multiplier\":0.5,\"start\":\"18:00\"}],\"web_search_rate\":30}", "is_active": 1, "is_system": 0, "pid": "69969", "pricing_type": "custom", "sort_order": 0, "created_at": "2026-09-15T10:08:16.106598+08:00", "updated_at": "2026-10-24T23:04:27.39509+08:00"}, "usage": {"prompt": 37929, "completion": 129, "cached": 36736, "total": 38058, "has_total_tokens": true, "image_tokens": 0}, "features": {"has_video": false, "has_audio": false, "has_image_ref": false, "duration_seconds": null, "resolution": null, "image_count": null, "service_tier": null, "prompt_extend": false, "mode": null, "sound": null, "cache_creation": null, "image_ref_count": null, "size": null, "quality": null, "text_characters": null, "fps": null, "version": null, "web_search": null, "time_multiplier": 0.5}, "discount": 0.6, "expect_cost": 0.001466}, {"log_id": 4377827, "model": "deepseek-v4.1-flash-1017", "billing_rule": "standard", "rule": {"id": 47, "name": "DeepSeek-V4.1-Flash计费", "billing_type": "tokens", "prompt_rate": 2, "completion_rate": 8, "cached_rate": 0.04, "claude_cache_creation_rate": 0, "claude_cache_read_rate": 0, "fixed_rate": 0, "duration_rate": 0, "billing_rule": "standard", "pricing_tiers": "[]", "extended_config": "{\"enable_time_multipliers\":true,\"time_multipliers\":[{\"end\":\"09:00\",\"multiplier\":0.5,\"start\":\"00:00\"},{\"end\":\"14:00\",\"multiplier\":0.5,\"start\":\"12:00\"},{\"end\":\"23:59\",\"multiplier\":0.5,\"start\":\"18:00\"}],\"web_search_rate\":30}", "is_active": 1, "is_system": 0, "pid": "69969", "pricing_type": "custom", "sort_order": 0, "created_at": "2026-09-15T10:08:16.106598+08:00", "updated_at": "2026-10-24T23:04:27.39509+08:00"}, "usage": {"prompt": 32628, "completion": 97, "cached": 30720, "total": 32725, "has_total_tokens": true, "image_tokens": 0}, "features": {"has_video": false, "has_audio": false, "has_image_ref": false, "duration_seconds": null, "resolution": null, "image_count": null, "service_tier": null, "prompt_extend": false, "mode": null, "sound": null, "cache_creation": null, "image_ref_count": null, "size": null, "quality": null, "text_characters": null, "fps": null, "version": null, "web_search": null, "time_multiplier": 0.5}, "discount": 0.6, "expect_cost": 0.001746}, {"log_id": 4377638, "model": "qwen3.8-max", "billing_rule": "standard", "rule": {"id": 39, "name": "qwen-3.8-max", "billing_type": "tokens", "prompt_rate": 12, "completion_rate": 36, "cached_rate": 1.5, "claude_cache_creation_rate": 0, "claude_cache_read_rate": 0, "fixed_rate": 0, "duration_rate": 0, "billing_rule": "standard", "pricing_tiers": "[]", "extended_config": "{\"enable_time_multipliers\":false,\"time_multipliers\":[],\"web_search_rate\":0}", "is_active": 1, "is_system": 0, "pid": "67061", "pricing_type": "custom", "sort_order": 0, "created_at": "2026-09-07T17:52:04.172005+08:00", "updated_at": "2026-10-13T12:37:55.069927+08:00"}, "usage": {"prompt": 151545, "completion": 626, "cached": 150528, "total": 152171, "has_total_tokens": true, "image_tokens": 0}, "features": {"has_video": false, "has_audio": false, "has_image_ref": false, "duration_seconds": null, "resolution": null, "image_count": null, "service_tier": null, "prompt_extend": false, "mode": null, "sound": null, "cache_creation": null, "image_ref_count": null, "size": null, "quality": null, "text_characters": null, "fps": null, "version": null, "web_search": null, "time_multiplier": 1.0}, "discount": 0.64, "expect_cost": 0.16674}, {"log_id": 4377586, "model": "qwen3.8-max", "billing_rule": "standard", "rule": {"id": 39, "name": "qwen-3.8-max", "billing_type": "tokens", "prompt_rate": 12, "completion_rate": 36, "cached_rate": 1.5, "claude_cache_creation_rate": 0, "claude_cache_read_rate": 0, "fixed_rate": 0, "duration_rate": 0, "billing_rule": "standard", "pricing_tiers": "[]", "extended_config": "{\"enable_time_multipliers\":false,\"time_multipliers\":[],\"web_search_rate\":0}", "is_active": 1, "is_system": 0, "pid": "67061", "pricing_type": "custom", "sort_order": 0, "created_at": "2026-09-07T17:52:04.172005+08:00", "updated_at": "2026-10-13T12:37:55.069927+08:00"}, "usage": {"prompt": 52904, "completion": 393, "cached": 51200, "total": 53297, "has_total_tokens": true, "image_tokens": 0}, "features": {"has_video": false, "has_audio": false, "has_image_ref": false, "duration_seconds": null, "resolution": null, "image_count": null, "service_tier": null, "prompt_extend": false, "mode": null, "sound": null, "cache_creation": null, "image_ref_count": null, "size": null, "quality": null, "text_characters": null, "fps": null, "version": null, "web_search": null, "time_multiplier": 1.0}, "discount": 0.64, "expect_cost": 0.071293}, {"log_id": 4377529, "model": "qwen3.8-max", "billing_rule": "standard", "rule": {"id": 39, "name": "qwen-3.8-max", "billing_type": "tokens", "prompt_rate": 12, "completion_rate": 36, "cached_rate": 1.5, "claude_cache_creation_rate": 0, "claude_cache_read_rate": 0, "fixed_rate": 0, "duration_rate": 0, "billing_rule": "standard", "pricing_tiers": "[]", "extended_config": "{\"enable_time_multipliers\":false,\"time_multipliers\":[],\"web_search_rate\":0}", "is_active": 1, "is_system": 0, "pid": "67061", "pricing_type": "custom", "sort_order": 0, "created_at": "2026-09-07T17:52:04.172005+08:00", "updated_at": "2026-10-13T12:37:55.069927+08:00"}, "usage": {"prompt": 38064, "completion": 258, "cached": 32768, "total": 38322, "has_total_tokens": true, "image_tokens": 0}, "features": {"has_video": false, "has_audio": false, "has_image_ref": false, "duration_seconds": null, "resolution": null, "image_count": null, "service_tier": null, "prompt_extend": false, "mode": null, "sound": null, "cache_creation": null, "image_ref_count": null, "size": null, "quality": null, "text_characters": null, "fps": null, "version": null, "web_search": null, "time_multiplier": 1.0}, "discount": 0.64, "expect_cost": 0.078075}, {"log_id": 4377254, "model": "glm-5-3-flashx", "billing_rule": "standard", "rule": {"id": 63, "name": "GLM-5.3-FlashX计费", "billing_type": "tokens", "prompt_rate": 2, "completion_rate": 7, "cached_rate": 0.57, "claude_cache_creation_rate": 0, "claude_cache_read_rate": 0, "fixed_rate": 0, "duration_rate": 0, "billing_rule": "standard", "pricing_tiers": "[]", "extended_config": "{\"enable_time_multipliers\":false,\"time_multipliers\":[],\"web_search_rate\":10}", "is_active": 1, "is_system": 0, "pid": "68481", "pricing_type": "custom", "sort_order": 0, "created_at": "2026-10-14T10:43:42.364939+08:00", "updated_at": "2026-10-27T15:22:42.518832+08:00"}, "usage": {"prompt": 26352, "completion": 2508, "cached": 192, "total": 28860, "has_total_tokens": true, "image_tokens": 0}, "features": {"has_video": false, "has_audio": false, "has_image_ref": false, "duration_seconds": null, "resolution": null, "image_count": null, "service_tier": null, "prompt_extend": false, "mode": null, "sound": null, "cache_creation": null, "image_ref_count": null, "size": null, "quality": null, "text_characters": null, "fps": null, "version": null, "web_search": null, "time_multiplier": 1.0}, "discount": 0.66, "expect_cost": 0.04619}, {"log_id": 4377200, "model": "glm-5-3-flashx", "billing_rule": "standard", "rule": {"id": 63, "name": "GLM-5.3-FlashX计费", "billing_type": "tokens", "prompt_rate": 2, "completion_rate": 7, "cached_rate": 0.57, "claude_cache_creation_rate": 0, "claude_cache_read_rate": 0, "fixed_rate": 0, "duration_rate": 0, "billing_rule": "standard", "pricing_tiers": "[]", "extended_config": "{\"enable_time_multipliers\":false,\"time_multipliers\":[],\"web_search_rate\":10}", "is_active": 1, "is_system": 0, "pid": "68481", "pricing_type": "custom", "sort_order": 0, "created_at": "2026-10-14T10:43:42.364939+08:00", "updated_at": "2026-10-27T15:22:42.518832+08:00"}, "usage": {"prompt": 26036, "completion": 1350, "cached": 192, "total": 27386, "has_total_tokens": true, "image_tokens": 0}, "features": {"has_video": false, "has_audio": false, "has_image_ref": false, "duration_seconds": null, "resolution": null, "image_count": null, "service_tier": null, "prompt_extend": false, "mode": null, "sound": null, "cache_creation": null, "image_ref_count": null, "size": null, "quality": null, "text_characters": null, "fps": null, "version": null, "web_search": null, "time_multiplier": 1.0}, "discount": 0.66, "expect_cost": 0.040423}, {"log_id": 4377176, "model": "glm-5-3-flashx", "billing_rule": "standard", "rule": {"id": 63, "name": "GLM-5.3-FlashX计费", "billing_type": "tokens", "prompt_rate": 2, "completion_rate": 7, "cached_rate": 0.57, "claude_cache_creation_rate": 0, "claude_cache_read_rate": 0, "fixed_rate": 0, "duration_rate": 0, "billing_rule": "standard", "pricing_tiers": "[]", "extended_config": "{\"enable_time_multipliers\":false,\"time_multipliers\":[],\"web_search_rate\":10}", "is_active": 1, "is_system": 0, "pid": "68481", "pricing_type": "custom", "sort_order": 0, "created_at": "2026-10-14T10:43:42.364939+08:00", "updated_at": "2026-10-27T15:22:42.518832+08:00"}, "usage": {"prompt": 25239, "completion": 310, "cached": 0, "total": 25549, "has_total_tokens": true, "image_tokens": 0}, "features": {"has_video": false, "has_audio": false, "has_image_ref": false, "duration_seconds": null, "resolution": null, "image_count": null, "service_tier": null, "prompt_extend": false, "mode": null, "sound": null, "cache_creation": null, "image_ref_count": null, "size": null, "quality": null, "text_characters": null, "fps": null, "version": null, "web_search": null, "time_multiplier": 1.0}, "discount": 0.66, "expect_cost": 0.034748}, {"log_id": 4376861, "model": "doubao-seedance-2-5", "billing_rule": "seedance2.0", "rule": {"id": 18, "name": "Seedance2.5官方计费", "billing_type": "tokens", "prompt_rate": 0, "completion_rate": 0, "cached_rate": 0, "claude_cache_creation_rate": 0, "claude_cache_read_rate": 0, "fixed_rate": 0, "duration_rate": 0, "billing_rule": "seedance2.0", "pricing_tiers": "[]", "extended_config": "{\"enable_time_multipliers\":false,\"resolution_rates\":{\"1080p\":{\"with_video\":46,\"without_video\":77},\"480p\":{\"with_video\":42,\"without_video\":70},\"720p\":{\"with_video\":42,\"without_video\":70}},\"time_multipliers\":[]}", "is_active": 1, "is_system": 1, "pid": "73119", "pricing_type": "official", "sort_order": 0, "created_at": "2026-08-10T14:58:21.722285+08:00", "updated_at": "2026-10-20T15:27:25.36732+08:00"}, "usage": {"prompt": 0, "completion": 540900, "cached": 0, "total": 540900, "has_total_tokens": true, "image_tokens": 0}, "features": {"has_video": false, "has_audio": true, "has_image_ref": false, "duration_seconds": 25.0, "resolution": "720p", "image_count": null, "service_tier": null, "prompt_extend": false, "mode": null, "sound": "on", "cache_creation": null, "image_ref_count": 3, "size": null, "quality": null, "text_characters": null, "fps": null, "version": null, "web_search": null, "time_multiplier": 1.0}, "discount": 0.9, "expect_cost": 34.0767}, {"log_id": 4375848, "model": "gpt-image-2", "billing_rule": "gpt_billing", "rule": {"id": 20, "name": "gpt-image-2计费", "billing_type": "tokens", "prompt_rate": 34, "completion_rate": 204, "cached_rate": 0, "claude_cache_creation_rate": 0, "claude_cache_read_rate": 0, "fixed_rate": 0, "duration_rate": 0, "billing_rule": "gpt_billing", "pricing_tiers": "[]", "extended_config": "{\"enable_time_multipliers\":false,\"gpt_config\":{\"cached_input_image\":{\"enabled\":true,\"rate\":13.6},\"cached_input_text\":{\"enabled\":true,\"rate\":8.5},\"input_image\":{\"enabled\":true,\"rate\":54.4},\"input_text\":{\"enabled\":true,\"rate\":34},\"output_image\":{\"enabled\":true,\"rate\":204}},\"time_multipliers\":[]}", "is_active": 1, "is_system": 0, "pid": "64085", "pricing_type": "custom", "sort_order": 0, "created_at": "2026-08-13T18:36:21.805233+08:00", "updated_at": "2026-10-27T15:50:09.323135+08:00"}, "usage": {"prompt": 479, "completion": 7370, "cached": 0, "total": 7849, "has_total_tokens": true}, "features": {"has_video": false, "has_audio": false, "has_image_ref": false, "duration_seconds": null, "resolution": "2k", "image_count": 1, "service_tier": null, "prompt_extend": false, "mode": null, "sound": null, "cache_creation": null, "image_ref_count": null, "size": "2560x1440", "quality": "high", "text_characters": null, "fps": null, "version": null, "web_search": null, "time_multiplier": 1.0}, "discount": 1.0, "expect_cost": 1.519766}, {"log_id": 4375783, "model": "gpt-image-2", "billing_rule": "gpt_billing", "rule": {"id": 20, "name": "gpt-image-2计费", "billing_type": "tokens", "prompt_rate": 34, "completion_rate": 204, "cached_rate": 0, "claude_cache_creation_rate": 0, "claude_cache_read_rate": 0, "fixed_rate": 0, "duration_rate": 0, "billing_rule": "gpt_billing", "pricing_tiers": "[]", "extended_config": "{\"enable_time_multipliers\":false,\"gpt_config\":{\"cached_input_image\":{\"enabled\":true,\"rate\":13.6},\"cached_input_text\":{\"enabled\":true,\"rate\":8.5},\"input_image\":{\"enabled\":true,\"rate\":54.4},\"input_text\":{\"enabled\":true,\"rate\":34},\"output_image\":{\"enabled\":true,\"rate\":204}},\"time_multipliers\":[]}", "is_active": 1, "is_system": 0, "pid": "64085", "pricing_type": "custom", "sort_order": 0, "created_at": "2026-08-13T18:36:21.805233+08:00", "updated_at": "2026-10-27T15:50:09.323135+08:00"}, "usage": {"prompt": 479, "completion": 7370, "cached": 0, "total": 7849, "has_total_tokens": true}, "features": {"has_video": false, "has_audio": false, "has_image_ref": false, "duration_seconds": null, "resolution": "2k", "image_count": 1, "service_tier": null, "prompt_extend": false, "mode": null, "sound": null, "cache_creation": null, "image_ref_count": null, "size": "2560x1440", "quality": "high", "text_characters": null, "fps": null, "version": null, "web_search": null, "time_multiplier": 1.0}, "discount": 1.0, "expect_cost": 1.519766}, {"log_id": 4375643, "model": "gpt-image-2", "billing_rule": "gpt_billing", "rule": {"id": 20, "name": "gpt-image-2计费", "billing_type": "tokens", "prompt_rate": 34, "completion_rate": 204, "cached_rate": 0, "claude_cache_creation_rate": 0, "claude_cache_read_rate": 0, "fixed_rate": 0, "duration_rate": 0, "billing_rule": "gpt_billing", "pricing_tiers": "[]", "extended_config": "{\"enable_time_multipliers\":false,\"gpt_config\":{\"cached_input_image\":{\"enabled\":true,\"rate\":13.6},\"cached_input_text\":{\"enabled\":true,\"rate\":8.5},\"input_image\":{\"enabled\":true,\"rate\":54.4},\"input_text\":{\"enabled\":true,\"rate\":34},\"output_image\":{\"enabled\":true,\"rate\":204}},\"time_multipliers\":[]}", "is_active": 1, "is_system": 0, "pid": "64085", "pricing_type": "custom", "sort_order": 0, "created_at": "2026-08-13T18:36:21.805233+08:00", "updated_at": "2026-10-27T15:50:09.323135+08:00"}, "usage": {"prompt": 481, "completion": 7370, "cached": 0, "total": 7851, "has_total_tokens": true}, "features": {"has_video": false, "has_audio": false, "has_image_ref": false, "duration_seconds": null, "resolution": "2k", "image_count": 1, "service_tier": null, "prompt_extend": false, "mode": null, "sound": null, "cache_creation": null, "image_ref_count": null, "size": "2560x1440", "quality": "high", "text_characters": null, "fps": null, "version": null, "web_search": null, "time_multiplier": 1.0}, "discount": 1.0, "expect_cost": 1.519834}, {"log_id": 4372149, "model": "doubao-seedance-2-0-fast", "billing_rule": "seedance2.0", "rule": {"id": 1, "name": "Seedance2.0Fast官方计费", "billing_type": "tokens", "prompt_rate": 0, "completion_rate": 0, "cached_rate": 0, "claude_cache_creation_rate": 0, "claude_cache_read_rate": 0, "fixed_rate": 0, "duration_rate": 0, "billing_rule": "seedance2.0", "pricing_tiers": "[]", "extended_config": "{\"enable_time_multipliers\":false,\"resolution_rates\":{\"480p\":{\"with_video\":22,\"without_video\":37},\"720p\":{\"with_video\":22,\"without_video\":37}},\"time_multipliers\":[]}", "is_active": 1, "is_system": 1, "pid": "73230", "pricing_type": "custom", "sort_order": 0, "created_at": "2026-07-29T12:24:59.97958+08:00", "updated_at": "2026-10-12T17:25:02.949568+08:00"}, "usage": {"prompt": 0, "completion": 108900, "cached": 0, "total": 108900, "has_total_tokens": true, "image_tokens": 0}, "features": {"has_video": false, "has_audio": false, "has_image_ref": false, "duration_seconds": 5.0, "resolution": "720p", "image_count": null, "service_tier": null, "prompt_extend": false, "mode": null, "sound": "off", "cache_creation": null, "image_ref_count": null, "size": null, "quality": null, "text_characters": null, "fps": null, "version": null, "web_search": null, "time_multiplier": 1.0}, "discount": 1.0, "expect_cost": 4.0293}, {"log_id": 4371722, "model": "doubao-seedance-2-0-fast", "billing_rule": "seedance2.0", "rule": {"id": 1, "name": "Seedance2.0Fast官方计费", "billing_type": "tokens", "prompt_rate": 0, "completion_rate": 0, "cached_rate": 0, "claude_cache_creation_rate": 0, "claude_cache_read_rate": 0, "fixed_rate": 0, "duration_rate": 0, "billing_rule": "seedance2.0", "pricing_tiers": "[]", "extended_config": "{\"enable_time_multipliers\":false,\"resolution_rates\":{\"480p\":{\"with_video\":22,\"without_video\":37},\"720p\":{\"with_video\":22,\"without_video\":37}},\"time_multipliers\":[]}", "is_active": 1, "is_system": 1, "pid": "73230", "pricing_type": "custom", "sort_order": 0, "created_at": "2026-07-29T12:24:59.97958+08:00", "updated_at": "2026-10-12T17:25:02.949568+08:00"}, "usage": {"prompt": 0, "completion": 108900, "cached": 0, "total": 108900, "has_total_tokens": true, "image_tokens": 0}, "features": {"has_video": false, "has_audio": false, "has_image_ref": false, "duration_seconds": 5.0, "resolution": "720p", "image_count": null, "service_tier": null, "prompt_extend": false, "mode": null, "sound": "off", "cache_creation": null, "image_ref_count": null, "size": null, "quality": null, "text_characters": null, "fps": null, "version": null, "web_search": null, "time_multiplier": 1.0}, "discount": 1.0, "expect_cost": 4.0293}, {"log_id": 4371694, "model": "gemini-3.8-flash", "billing_rule": "standard", "rule": {"id": 58, "name": "gemini-3.8-flash计费", "billing_type": "tokens", "prompt_rate": 5.085, "completion_rate": 25.425, "cached_rate": 0.5085, "claude_cache_creation_rate": 0, "claude_cache_read_rate": 0, "fixed_rate": 0, "duration_rate": 0, "billing_rule": "standard", "pricing_tiers": "[]", "extended_config": "{\"enable_time_multipliers\":false,\"time_multipliers\":[],\"web_search_rate\":94.92}", "is_active": 1, "is_system": 0, "pid": "69505", "pricing_type": "custom", "sort_order": 0, "created_at": "2026-10-08T15:25:48.976912+08:00", "updated_at": "2026-10-27T15:38:07.025938+08:00"}, "usage": {"prompt": 5, "completion": 70, "cached": 0, "total": 75, "has_total_tokens": true, "image_tokens": 0}, "features": {"has_video": false, "has_audio": false, "has_image_ref": false, "duration_seconds": null, "resolution": null, "image_count": null, "service_tier": null, "prompt_extend": false, "mode": null, "sound": null, "cache_creation": null, "image_ref_count": null, "size": null, "quality": null, "text_characters": null, "fps": null, "version": null, "web_search": null, "time_multiplier": 1.0}, "discount": 1.0, "expect_cost": 0.001805}, {"log_id": 4368987, "model": "gemini-nano-banana-2.1", "billing_rule": "standard", "rule": {"id": 23, "name": "Nano Banana 2计费", "billing_type": "tokens", "prompt_rate": 3.4, "completion_rate": 408, "cached_rate": 0, "claude_cache_creation_rate": 0, "claude_cache_read_rate": 0, "fixed_rate": 0, "duration_rate": 0, "billing_rule": "standard", "pricing_tiers": "[]", "extended_config": "{\"web_search_rate\":0,\"enable_time_multipliers\":false,\"time_multipliers\":[]}", "is_active": 1, "is_system": 0, "pid": "68778", "pricing_type": "custom", "sort_order": 0, "created_at": "2026-08-14T15:31:25.885494+08:00", "updated_at": "2026-08-14T15:31:25.885494+08:00"}, "usage": {"prompt": 7, "completion": 1120, "cached": 0, "total": 1127, "has_total_tokens": true, "image_tokens": 0}, "features": {"has_video": false, "has_audio": false, "has_image_ref": false, "duration_seconds": null, "resolution": "1k", "image_count": 1, "service_tier": null, "prompt_extend": false, "mode": null, "sound": null, "cache_creation": null, "image_ref_count": null, "size": null, "quality": null, "text_characters": null, "fps": null, "version": null, "web_search": null, "time_multiplier": 1.0}, "discount": 1.0, "expect_cost": 0.456984}, {"log_id": 4368671, "model": "doubao-seedance-2-0-fast", "billing_rule": "seedance2.0", "rule": {"id": 1, "name": "Seedance2.0Fast官方计费", "billing_type": "tokens", "prompt_rate": 0, "completion_rate": 0, "cached_rate": 0, "claude_cache_creation_rate": 0, "claude_cache_read_rate": 0, "fixed_rate": 0, "duration_rate": 0, "billing_rule": "seedance2.0", "pricing_tiers": "[]", "extended_config": "{\"enable_time_multipliers\":false,\"resolution_rates\":{\"480p\":{\"with_video\":22,\"without_video\":37},\"720p\":{\"with_video\":22,\"without_video\":37}},\"time_multipliers\":[]}", "is_active": 1, "is_system": 1, "pid": "73230", "pricing_type": "custom", "sort_order": 0, "created_at": "2026-07-29T12:24:59.97958+08:00", "updated_at": "2026-10-12T17:25:02.949568+08:00"}, "usage": {"prompt": 0, "completion": 108900, "cached": 0, "total": 108900, "has_total_tokens": true, "image_tokens": 0}, "features": {"has_video": false, "has_audio": true, "has_image_ref": false, "duration_seconds": 5.0, "resolution": "720p", "image_count": null, "service_tier": null, "prompt_extend": false, "mode": null, "sound": "on", "cache_creation": null, "image_ref_count": null, "size": null, "quality": null, "text_characters": null, "fps": null, "version": null, "web_search": null, "time_multiplier": 1.0}, "discount": 1.0, "expect_cost": 4.0293}, {"log_id": 4368618, "model": "gemini-3.8-flash", "billing_rule": "standard", "rule": {"id": 58, "name": "gemini-3.8-flash计费", "billing_type": "tokens", "prompt_rate": 5.085, "completion_rate": 25.425, "cached_rate": 0.5085, "claude_cache_creation_rate": 0, "claude_cache_read_rate": 0, "fixed_rate": 0, "duration_rate": 0, "billing_rule": "standard", "pricing_tiers": "[]", "extended_config": "{\"enable_time_multipliers\":false,\"time_multipliers\":[],\"web_search_rate\":94.92}", "is_active": 1, "is_system": 0, "pid": "69505", "pricing_type": "custom", "sort_order": 0, "created_at": "2026-10-08T15:25:48.976912+08:00", "updated_at": "2026-10-27T15:38:07.025938+08:00"}, "usage": {"prompt": 2, "completion": 7, "cached": 0, "total": 9, "has_total_tokens": true, "image_tokens": 0}, "features": {"has_video": false, "has_audio": false, "has_image_ref": false, "duration_seconds": null, "resolution": null, "image_count": null, "service_tier": null, "prompt_extend": false, "mode": null, "sound": null, "cache_creation": null, "image_ref_count": null, "size": null, "quality": null, "text_characters": null, "fps": null, "version": null, "web_search": null, "time_multiplier": 1.0}, "discount": 1.0, "expect_cost": 0.000188}, {"log_id": 4367874, "model": "gpt-6.1-sol", "billing_rule": "tiered", "rule": {"id": 66, "name": "GPT-6.1 Sol计费", "billing_type": "tokens", "prompt_rate": 0, "completion_rate": 0, "cached_rate": 0, "claude_cache_creation_rate": 0, "claude_cache_read_rate": 0, "fixed_rate": 0, "duration_rate": 0, "billing_rule": "tiered", "pricing_tiers": "[{\"cache_write_rate\":16.95,\"cached_rate\":0.68,\"completion_rate\":67.8,\"enabled\":true,\"max_completion_tokens\":272,\"max_prompt_tokens\":272,\"prompt_rate\":13.56},{\"cache_write_rate\":33.9,\"cached_rate\":1.36,\"completion_rate\":101.7,\"enabled\":true,\"max_completion_tokens\":1024,\"max_prompt_tokens\":1024,\"prompt_rate\":27.12}]", "extended_config": "{\"enable_time_multipliers\":false,\"time_multipliers\":[],\"web_search_rate\":67.8}", "is_active": 1, "is_system": 0, "pid": "69199", "pricing_type": "custom", "sort_order": 0, "created_at": "2026-10-19T15:57:53.479241+08:00", "updated_at": "2026-10-27T15:49:26.109252+08:00"}, "usage": {"prompt": 4232, "completion": 110, "cached": 4096, "total": 4342, "has_total_tokens": true, "image_tokens": 0}, "features": {"has_video": false, "has_audio": false, "has_image_ref": false, "duration_seconds": null, "resolution": null, "image_count": null, "service_tier": null, "prompt_extend": false, "mode": null, "sound": null, "cache_creation": null, "image_ref_count": null, "size": null, "quality": null, "text_characters": null, "fps": null, "version": null, "web_search": null, "time_multiplier": 1.0}, "discount": 0.45, "expect_cost": 0.005439}, {"log_id": 4367783, "model": "gpt-6-sol", "billing_rule": "tiered", "rule": {"id": 66, "name": "GPT-6.1 Sol计费", "billing_type": "tokens", "prompt_rate": 0, "completion_rate": 0, "cached_rate": 0, "claude_cache_creation_rate": 0, "claude_cache_read_rate": 0, "fixed_rate": 0, "duration_rate": 0, "billing_rule": "tiered", "pricing_tiers": "[{\"cache_write_rate\":16.95,\"cached_rate\":0.68,\"completion_rate\":67.8,\"enabled\":true,\"max_completion_tokens\":272,\"max_prompt_tokens\":272,\"prompt_rate\":13.56},{\"cache_write_rate\":33.9,\"cached_rate\":1.36,\"completion_rate\":101.7,\"enabled\":true,\"max_completion_tokens\":1024,\"max_prompt_tokens\":1024,\"prompt_rate\":27.12}]", "extended_config": "{\"enable_time_multipliers\":false,\"time_multipliers\":[],\"web_search_rate\":67.8}", "is_active": 1, "is_system": 0, "pid": "69199", "pricing_type": "custom", "sort_order": 0, "created_at": "2026-10-19T15:57:53.479241+08:00", "updated_at": "2026-10-27T15:49:26.109252+08:00"}, "usage": {"prompt": 4396, "completion": 93, "cached": 4224, "total": 4489, "has_total_tokens": true, "image_tokens": 0}, "features": {"has_video": false, "has_audio": false, "has_image_ref": false, "duration_seconds": null, "resolution": null, "image_count": null, "service_tier": null, "prompt_extend": false, "mode": null, "sound": null, "cache_creation": null, "image_ref_count": null, "size": null, "quality": null, "text_characters": null, "fps": null, "version": null, "web_search": null, "time_multiplier": 1.0}, "discount": 0.45, "expect_cost": 0.00518}, {"log_id": 4367613, "model": "gpt-6-astra", "billing_rule": "tiered", "rule": {"id": 66, "name": "GPT-6.1 Sol计费", "billing_type": "tokens", "prompt_rate": 0, "completion_rate": 0, "cached_rate": 0, "claude_cache_creation_rate": 0, "claude_cache_read_rate": 0, "fixed_rate": 0, "duration_rate": 0, "billing_rule": "tiered", "pricing_tiers": "[{\"cache_write_rate\":16.95,\"cached_rate\":0.68,\"completion_rate\":67.8,\"enabled\":true,\"max_completion_tokens\":272,\"max_prompt_tokens\":272,\"prompt_rate\":13.56},{\"cache_write_rate\":33.9,\"cached_rate\":1.36,\"completion_rate\":101.7,\"enabled\":true,\"max_completion_tokens\":1024,\"max_prompt_tokens\":1024,\"prompt_rate\":27.12}]", "extended_config": "{\"enable_time_multipliers\":false,\"time_multipliers\":[],\"web_search_rate\":67.8}", "is_active": 1, "is_system": 0, "pid": "69199", "pricing_type": "custom", "sort_order": 0, "created_at": "2026-10-19T15:57:53.479241+08:00", "updated_at": "2026-10-27T15:49:26.109252+08:00"}, "usage": {"prompt": 4130, "completion": 124, "cached": 3968, "total": 4254, "has_total_tokens": true, "image_tokens": 0}, "features": {"has_video": false, "has_audio": false, "has_image_ref": false, "duration_seconds": null, "resolution": null, "image_count": null, "service_tier": null, "prompt_extend": false, "mode": null, "sound": null, "cache_creation": null, "image_ref_count": null, "size": null, "quality": null, "text_characters": null, "fps": null, "version": null, "web_search": null, "time_multiplier": 1.0}, "discount": 0.45, "expect_cost": 0.005986}, {"log_id": 4367472, "model": "gpt-5.6-terra", "billing_rule": "tiered", "rule": {"id": 32, "name": "gpt-5.6-terra计费", "billing_type": "tokens", "prompt_rate": 0, "completion_rate": 0, "cached_rate": 0, "claude_cache_creation_rate": 0, "claude_cache_read_rate": 0, "fixed_rate": 0, "duration_rate": 0, "billing_rule": "tiered", "pricing_tiers": "[{\"cache_write_rate\":0,\"cached_rate\":1.356,\"completion_rate\":81.36,\"enabled\":true,\"max_completion_tokens\":272,\"max_prompt_tokens\":272,\"prompt_rate\":13.56},{\"cache_write_rate\":0,\"cached_rate\":2.712,\"completion_rate\":122.04,\"enabled\":true,\"max_completion_tokens\":1024,\"max_prompt_tokens\":1024,\"prompt_rate\":27.12}]", "extended_config": "{\"enable_time_multipliers\":false,\"time_multipliers\":[],\"web_search_rate\":67.8}", "is_active": 1, "is_system": 0, "pid": "63257", "pricing_type": "custom", "sort_order": 0, "created_at": "2026-08-17T21:22:29.894602+08:00", "updated_at": "2026-10-27T15:49:46.870563+08:00"}, "usage": {"prompt": 16, "completion": 104, "cached": 0, "total": 120, "has_total_tokens": true, "image_tokens": 0}, "features": {"has_video": false, "has_audio": false, "has_image_ref": false, "duration_seconds": null, "resolution": null, "image_count": null, "service_tier": null, "prompt_extend": false, "mode": null, "sound": null, "cache_creation": null, "image_ref_count": null, "size": null, "quality": null, "text_characters": null, "fps": null, "version": null, "web_search": null, "time_multiplier": 1.0}, "discount": 0.45, "expect_cost": 0.003905}, {"log_id": 4367299, "model": "gpt-5.6-sol", "billing_rule": "tiered", "rule": {"id": 33, "name": "gpt-5.6-sol计费", "billing_type": "tokens", "prompt_rate": 0, "completion_rate": 0, "cached_rate": 0, "claude_cache_creation_rate": 0, "claude_cache_read_rate": 0, "fixed_rate": 0, "duration_rate": 0, "billing_rule": "tiered", "pricing_tiers": "[{\"cache_write_rate\":0,\"cached_rate\":2.712,\"completion_rate\":135.6,\"enabled\":true,\"max_completion_tokens\":272,\"max_prompt_tokens\":272,\"prompt_rate\":27.12},{\"cache_write_rate\":0,\"cached_rate\":5.424,\"completion_rate\":203.4,\"enabled\":true,\"max_completion_tokens\":1024,\"max_prompt_tokens\":1024,\"prompt_rate\":54.24}]", "extended_config": "{\"enable_time_multipliers\":false,\"time_multipliers\":[],\"web_search_rate\":67.8}", "is_active": 1, "is_system": 0, "pid": "63667", "pricing_type": "custom", "sort_order": 0, "created_at": "2026-08-17T21:22:51.496406+08:00", "updated_at": "2026-10-27T15:49:35.366166+08:00"}, "usage": {"prompt": 4396, "completion": 119, "cached": 4224, "total": 4515, "has_total_tokens": true, "image_tokens": 0}, "features": {"has_video": false, "has_audio": false, "has_image_ref": false, "duration_seconds": null, "resolution": null, "image_count": null, "service_tier": null, "prompt_extend": false, "mode": null, "sound": null, "cache_creation": null, "image_ref_count": null, "size": null, "quality": null, "text_characters": null, "fps": null, "version": null, "web_search": null, "time_multiplier": 1.0}, "discount": 0.45, "expect_cost": 0.014515}, {"log_id": 4367180, "model": "gpt-5.6-luna", "billing_rule": "tiered", "rule": {"id": 31, "name": "gpt-5.6-luna计费", "billing_type": "tokens", "prompt_rate": 0, "completion_rate": 0, "cached_rate": 0, "claude_cache_creation_rate": 0, "claude_cache_read_rate": 0, "fixed_rate": 0, "duration_rate": 0, "billing_rule": "tiered", "pricing_tiers": "[{\"cache_write_rate\":0,\"cached_rate\":0.1356,\"completion_rate\":8.136,\"enabled\":true,\"max_completion_tokens\":272,\"max_prompt_tokens\":272,\"prompt_rate\":1.356},{\"cache_write_rate\":0,\"cached_rate\":0.2712,\"completion_rate\":12.204,\"enabled\":true,\"max_completion_tokens\":1024,\"max_prompt_tokens\":1024,\"prompt_rate\":2.712}]", "extended_config": "{\"enable_time_multipliers\":false,\"time_multipliers\":[],\"web_search_rate\":67.8}", "is_active": 1, "is_system": 0, "pid": "68712", "pricing_type": "custom", "sort_order": 0, "created_at": "2026-08-17T21:21:56.377109+08:00", "updated_at": "2026-10-27T15:48:32.12566+08:00"}, "usage": {"prompt": 4396, "completion": 121, "cached": 4224, "total": 4517, "has_total_tokens": true, "image_tokens": 0}, "features": {"has_video": false, "has_audio": false, "has_image_ref": false, "duration_seconds": null, "resolution": null, "image_count": null, "service_tier": null, "prompt_extend": false, "mode": null, "sound": null, "cache_creation": null, "image_ref_count": null, "size": null, "quality": null, "text_characters": null, "fps": null, "version": null, "web_search": null, "time_multiplier": 1.0}, "discount": 0.45, "expect_cost": 0.000806}, {"log_id": 4367106, "model": "claude-sonnet-4-6", "billing_rule": "standard", "rule": {"id": 17, "name": "claude-sonnet-4-6计费", "billing_type": "tokens", "prompt_rate": 20.34, "completion_rate": 101.7, "cached_rate": 0, "claude_cache_creation_rate": 2.034, "claude_cache_read_rate": 25.425, "fixed_rate": 0, "duration_rate": 0, "billing_rule": "standard", "pricing_tiers": "[]", "extended_config": "{\"web_search_rate\":0,\"enable_time_multipliers\":false,\"time_multipliers\":[]}", "is_active": 1, "is_system": 0, "pid": "67328", "pricing_type": "custom", "sort_order": 0, "created_at": "2026-08-06T11:52:19.357542+08:00", "updated_at": "2026-08-06T11:52:19.357542+08:00"}, "usage": {"prompt": 487, "completion": 159, "cached": 0, "total": 646, "has_total_tokens": true, "image_tokens": 0}, "features": {"has_video": false, "has_audio": false, "has_image_ref": false, "duration_seconds": null, "resolution": null, "image_count": null, "service_tier": null, "prompt_extend": false, "mode": null, "sound": null, "cache_creation": null, "image_ref_count": null, "size": null, "quality": null, "text_characters": null, "fps": null, "version": null, "web_search": null, "time_multiplier": 1.0}, "discount": 1.0, "expect_cost": 0.026076}, {"log_id": 4367007, "model": "claude-opus-5", "billing_rule": "standard", "rule": {"id": 37, "name": "claude-opus-5计费", "billing_type": "tokens", "prompt_rate": 33.9, "completion_rate": 169.5, "cached_rate": 0, "claude_cache_creation_rate": 42.375, "claude_cache_read_rate": 3.39, "fixed_rate": 0, "duration_rate": 0, "billing_rule": "standard", "pricing_tiers": "[]", "extended_config": "{\"enable_time_multipliers\":false,\"time_multipliers\":[],\"web_search_rate\":0}", "is_active": 1, "is_system": 0, "pid": "63949", "pricing_type": "custom", "sort_order": 0, "created_at": "2026-09-02T10:44:37.296293+08:00", "updated_at": "2026-09-07T14:52:15.216113+08:00"}, "usage": {"prompt": 25, "completion": 242, "cached": 60, "total": 267, "has_total_tokens": true}, "features": {"has_video": false, "has_audio": false, "has_image_ref": false, "duration_seconds": null, "resolution": null, "image_count": null, "service_tier": null, "prompt_extend": false, "mode": null, "sound": null, "cache_creation": null, "image_ref_count": null, "size": null, "quality": null, "text_characters": null, "fps": null, "version": null, "web_search": null, "time_multiplier": 1.0}, "discount": 1.0, "expect_cost": 0.04207}, {"log_id": 4366941, "model": "claude-opus-4-8", "billing_rule": "standard", "rule": {"id": 27, "name": "claude-opus计费", "billing_type": "tokens", "prompt_rate": 33.9, "completion_rate": 169.5, "cached_rate": 0, "claude_cache_creation_rate": 42.375, "claude_cache_read_rate": 3.39, "fixed_rate": 0, "duration_rate": 0, "billing_rule": "standard", "pricing_tiers": "[]", "extended_config": "{\"enable_time_multipliers\":false,\"time_multipliers\":[],\"web_search_rate\":0}", "is_active": 1, "is_system": 0, "pid": "68535", "pricing_type": "custom", "sort_order": 0, "created_at": "2026-08-17T15:30:18.359718+08:00", "updated_at": "2026-09-07T14:53:29.01716+08:00"}, "usage": {"prompt": 25, "completion": 201, "cached": 60, "total": 226, "has_total_tokens": true}, "features": {"has_video": false, "has_audio": false, "has_image_ref": false, "duration_seconds": null, "resolution": null, "image_count": null, "service_tier": null, "prompt_extend": false, "mode": null, "sound": null, "cache_creation": 3, "image_ref_count": null, "size": null, "quality": null, "text_characters": null, "fps": null, "version": null, "web_search": null, "time_multiplier": 1.0}, "discount": 1.0, "expect_cost": 0.035248}, {"log_id": 4366821, "model": "claude-opus-4-6", "billing_rule": "standard", "rule": {"id": 27, "name": "claude-opus计费", "billing_type": "tokens", "prompt_rate": 33.9, "completion_rate": 169.5, "cached_rate": 0, "claude_cache_creation_rate": 42.375, "claude_cache_read_rate": 3.39, "fixed_rate": 0, "duration_rate": 0, "billing_rule": "standard", "pricing_tiers": "[]", "extended_config": "{\"enable_time_multipliers\":false,\"time_multipliers\":[],\"web_search_rate\":0}", "is_active": 1, "is_system": 0, "pid": "68535", "pricing_type": "custom", "sort_order": 0, "created_at": "2026-08-17T15:30:18.359718+08:00", "updated_at": "2026-09-07T14:53:29.01716+08:00"}, "usage": {"prompt": 25, "completion": 229, "cached": 60, "total": 254, "has_total_tokens": true}, "features": {"has_video": false, "has_audio": false, "has_image_ref": false, "duration_seconds": null, "resolution": null, "image_count": null, "service_tier": null, "prompt_extend": false, "mode": null, "sound": null, "cache_creation": 3, "image_ref_count": null, "size": null, "quality": null, "text_characters": null, "fps": null, "version": null, "web_search": null, "time_multiplier": 1.0}, "discount": 1.0, "expect_cost": 0.039994}, {"log_id": 4366710, "model": "claude-opus-4-5", "billing_rule": "standard", "rule": {"id": 37, "name": "claude-opus-5计费", "billing_type": "tokens", "prompt_rate": 33.9, "completion_rate": 169.5, "cached_rate": 0, "claude_cache_creation_rate": 42.375, "claude_cache_read_rate": 3.39, "fixed_rate": 0, "duration_rate": 0, "billing_rule": "standard", "pricing_tiers": "[]", "extended_config": "{\"enable_time_multipliers\":false,\"time_multipliers\":[],\"web_search_rate\":0}", "is_active": 1, "is_system": 0, "pid": "63949", "pricing_type": "custom", "sort_order": 0, "created_at": "2026-09-02T10:44:37.296293+08:00", "updated_at": "2026-09-07T14:52:15.216113+08:00"}, "usage": {"prompt": 25, "completion": 200, "cached": 60, "total": 225, "has_total_tokens": true}, "features": {"has_video": false, "has_audio": false, "has_image_ref": false, "duration_seconds": null, "resolution": null, "image_count": null, "service_tier": null, "prompt_extend": false, "mode": null, "sound": null, "cache_creation": 3, "image_ref_count": null, "size": null, "quality": null, "text_characters": null, "fps": null, "version": null, "web_search": null, "time_multiplier": 1.0}, "discount": 1.0, "expect_cost": 0.035078}, {"log_id": 4366617, "model": "claude-haiku-4-5", "billing_rule": "tiered", "rule": {"id": 70, "name": "Claude Haiku 4.5计费", "billing_type": "tokens", "prompt_rate": 0, "completion_rate": 0, "cached_rate": 0, "claude_cache_creation_rate": 0, "claude_cache_read_rate": 0, "fixed_rate": 0, "duration_rate": 0, "billing_rule": "tiered", "pricing_tiers": "[{\"cache_write_rate\":0.125,\"cached_rate\":0.01,\"completion_rate\":3.39,\"enabled\":true,\"max_completion_tokens\":100,\"max_prompt_tokens\":100,\"prompt_rate\":0.678},{\"cache_write_rate\":0.625,\"cached_rate\":0.05,\"completion_rate\":16.95,\"enabled\":true,\"max_completion_tokens\":1024,\"max_prompt_tokens\":1024,\"prompt_rate\":3.39}]", "extended_config": "{\"enable_time_multipliers\":false,\"time_multipliers\":[],\"web_search_rate\":67.8}", "is_active": 1, "is_system": 0, "pid": "64509", "pricing_type": "custom", "sort_order": 0, "created_at": "2026-10-23T15:07:47.997183+08:00", "updated_at": "2026-10-27T14:49:18.380703+08:00"}, "usage": {"prompt": 2525, "completion": 142, "cached": 0, "total": 2667, "has_total_tokens": true, "image_tokens": 0}, "features": {"has_video": false, "has_audio": false, "has_image_ref": false, "duration_seconds": null, "resolution": null, "image_count": null, "service_tier": null, "prompt_extend": false, "mode": null, "sound": null, "cache_creation": null, "image_ref_count": null, "size": null, "quality": null, "text_characters": null, "fps": null, "version": null, "web_search": null, "time_multiplier": 1.0}, "discount": 1.0, "expect_cost": 0.002193}, {"log_id": 4366538, "model": "gemini-3.8-flash", "billing_rule": "standard", "rule": {"id": 58, "name": "gemini-3.8-flash计费", "billing_type": "tokens", "prompt_rate": 5.085, "completion_rate": 25.425, "cached_rate": 0.5085, "claude_cache_creation_rate": 0, "claude_cache_read_rate": 0, "fixed_rate": 0, "duration_rate": 0, "billing_rule": "standard", "pricing_tiers": "[]", "extended_config": "{\"enable_time_multipliers\":false,\"time_multipliers\":[],\"web_search_rate\":94.92}", "is_active": 1, "is_system": 0, "pid": "69505", "pricing_type": "custom", "sort_order": 0, "created_at": "2026-10-08T15:25:48.976912+08:00", "updated_at": "2026-10-27T15:38:07.025938+08:00"}, "usage": {"prompt": 14, "completion": 1966, "cached": 0, "total": 1980, "has_total_tokens": true, "image_tokens": 0}, "features": {"has_video": false, "has_audio": false, "has_image_ref": false, "duration_seconds": null, "resolution": null, "image_count": null, "service_tier": null, "prompt_extend": false, "mode": null, "sound": null, "cache_creation": null, "image_ref_count": null, "size": null, "quality": null, "text_characters": null, "fps": null, "version": null, "web_search": null, "time_multiplier": 1.0}, "discount": 1.0, "expect_cost": 0.050057}, {"log_id": 4366517, "model": "claude-fable-5-1", "billing_rule": "standard", "rule": {"id": 61, "name": "Claude Fable 5.1计费", "billing_type": "tokens", "prompt_rate": 67.8, "completion_rate": 339, "cached_rate": 0, "claude_cache_creation_rate": 84.75, "claude_cache_read_rate": 1.695, "fixed_rate": 0, "duration_rate": 0, "billing_rule": "standard", "pricing_tiers": "[]", "extended_config": "{\"enable_time_multipliers\":false,\"time_multipliers\":[],\"web_search_rate\":67.8}", "is_active": 1, "is_system": 0, "pid": "69062", "pricing_type": "custom", "sort_order": 0, "created_at": "2026-10-13T09:49:37.624474+08:00", "updated_at": "2026-10-13T09:49:48.237771+08:00"}, "usage": {"prompt": 4, "completion": 200, "cached": 645, "total": 204, "has_total_tokens": true}, "features": {"has_video": false, "has_audio": false, "has_image_ref": false, "duration_seconds": null, "resolution": null, "image_count": null, "service_tier": null, "prompt_extend": false, "mode": null, "sound": null, "cache_creation": null, "image_ref_count": null, "size": null, "quality": null, "text_characters": null, "fps": null, "version": null, "web_search": null, "time_multiplier": 1.0}, "discount": 0.65, "expect_cost": 0.044957}, {"log_id": 4366403, "model": "claude-fable-5", "billing_rule": "standard", "rule": {"id": 38, "name": "claude-fable-5计费", "billing_type": "tokens", "prompt_rate": 67.8, "completion_rate": 339, "cached_rate": 0, "claude_cache_creation_rate": 84.75, "claude_cache_read_rate": 6.78, "fixed_rate": 0, "duration_rate": 0, "billing_rule": "standard", "pricing_tiers": "[]", "extended_config": "{\"enable_time_multipliers\":false,\"time_multipliers\":[],\"web_search_rate\":0}", "is_active": 1, "is_system": 0, "pid": "64011", "pricing_type": "custom", "sort_order": 0, "created_at": "2026-09-02T10:45:16.883777+08:00", "updated_at": "2026-09-07T14:51:56.221144+08:00"}, "usage": {"prompt": 2, "completion": 191, "cached": 645, "total": 193, "has_total_tokens": true}, "features": {"has_video": false, "has_audio": false, "has_image_ref": false, "duration_seconds": null, "resolution": null, "image_count": null, "service_tier": null, "prompt_extend": false, "mode": null, "sound": null, "cache_creation": null, "image_ref_count": null, "size": null, "quality": null, "text_characters": null, "fps": null, "version": null, "web_search": null, "time_multiplier": 1.0}, "discount": 1.0, "expect_cost": 0.069258}, {"log_id": 4365913, "model": "claude-sonnet-5", "billing_rule": "standard", "rule": {"id": 36, "name": "claude-sonnet-5计费", "billing_type": "tokens", "prompt_rate": 13.56, "completion_rate": 67.8, "cached_rate": 0, "claude_cache_creation_rate": 16.95, "claude_cache_read_rate": 1.356, "fixed_rate": 0, "duration_rate": 0, "billing_rule": "standard", "pricing_tiers": "[]", "extended_config": "{\"enable_time_multipliers\":false,\"time_multipliers\":[],\"web_search_rate\":0}", "is_active": 1, "is_system": 0, "pid": "64645", "pricing_type": "custom", "sort_order": 0, "created_at": "2026-09-02T10:43:55.258086+08:00", "updated_at": "2026-09-07T14:52:35.486751+08:00"}, "usage": {"prompt": 25, "completion": 453, "cached": 481, "total": 478, "has_total_tokens": true}, "features": {"has_video": false, "has_audio": false, "has_image_ref": false, "duration_seconds": null, "resolution": null, "image_count": null, "service_tier": null, "prompt_extend": false, "mode": null, "sound": null, "cache_creation": null, "image_ref_count": null, "size": null, "quality": null, "text_characters": null, "fps": null, "version": null, "web_search": null, "time_multiplier": 1.0}, "discount": 1.0, "expect_cost": 0.031705}, {"log_id": 4365490, "model": "claude-sonnet-5", "billing_rule": "standard", "rule": {"id": 36, "name": "claude-sonnet-5计费", "billing_type": "tokens", "prompt_rate": 13.56, "completion_rate": 67.8, "cached_rate": 0, "claude_cache_creation_rate": 16.95, "claude_cache_read_rate": 1.356, "fixed_rate": 0, "duration_rate": 0, "billing_rule": "standard", "pricing_tiers": "[]", "extended_config": "{\"enable_time_multipliers\":false,\"time_multipliers\":[],\"web_search_rate\":0}", "is_active": 1, "is_system": 0, "pid": "64645", "pricing_type": "custom", "sort_order": 0, "created_at": "2026-09-02T10:43:55.258086+08:00", "updated_at": "2026-09-07T14:52:35.486751+08:00"}, "usage": {"prompt": 25, "completion": 520, "cached": 0, "total": 545, "has_total_tokens": true, "image_tokens": 0}, "features": {"has_video": false, "has_audio": false, "has_image_ref": false, "duration_seconds": null, "resolution": null, "image_count": null, "service_tier": null, "prompt_extend": false, "mode": null, "sound": null, "cache_creation": null, "image_ref_count": null, "size": null, "quality": null, "text_characters": null, "fps": null, "version": null, "web_search": null, "time_multiplier": 1.0}, "discount": 1.0, "expect_cost": 0.035595}, {"log_id": 4365299, "model": "claude-opus-5-5", "billing_rule": "standard", "rule": {"id": 62, "name": "Claude Opus 5.5计费", "billing_type": "tokens", "prompt_rate": 27.12, "completion_rate": 135.6, "cached_rate": 0, "claude_cache_creation_rate": 33.9, "claude_cache_read_rate": 1.36, "fixed_rate": 0, "duration_rate": 0, "billing_rule": "standard", "pricing_tiers": "[]", "extended_config": "{\"enable_time_multipliers\":false,\"time_multipliers\":[],\"web_search_rate\":67.8}", "is_active": 1, "is_system": 0, "pid": "69135", "pricing_type": "custom", "sort_order": 0, "created_at": "2026-10-13T09:51:08.642277+08:00", "updated_at": "2026-10-13T09:51:08.642277+08:00"}, "usage": {"prompt": 4, "completion": 200, "cached": 662, "total": 204, "has_total_tokens": true}, "features": {"has_video": false, "has_audio": false, "has_image_ref": false, "duration_seconds": null, "resolution": null, "image_count": null, "service_tier": null, "prompt_extend": false, "mode": null, "sound": null, "cache_creation": null, "image_ref_count": null, "size": null, "quality": null, "text_characters": null, "fps": null, "version": null, "web_search": null, "time_multiplier": 1.0}, "discount": 0.65, "expect_cost": 0.018284}, {"log_id": 4365229, "model": "claude-opus-5-5", "billing_rule": "standard", "rule": {"id": 62, "name": "Claude Opus 5.5计费", "billing_type": "tokens", "prompt_rate": 27.12, "completion_rate": 135.6, "cached_rate": 0, "claude_cache_creation_rate": 33.9, "claude_cache_read_rate": 1.36, "fixed_rate": 0, "duration_rate": 0, "billing_rule": "standard", "pricing_tiers": "[]", "extended_config": "{\"enable_time_multipliers\":false,\"time_multipliers\":[],\"web_search_rate\":67.8}", "is_active": 1, "is_system": 0, "pid": "69135", "pricing_type": "custom", "sort_order": 0, "created_at": "2026-10-13T09:51:08.642277+08:00", "updated_at": "2026-10-13T09:51:08.642277+08:00"}, "usage": {"prompt": 4, "completion": 200, "cached": 662, "total": 204, "has_total_tokens": true}, "features": {"has_video": false, "has_audio": false, "has_image_ref": false, "duration_seconds": null, "resolution": null, "image_count": null, "service_tier": null, "prompt_extend": false, "mode": null, "sound": null, "cache_creation": null, "image_ref_count": null, "size": null, "quality": null, "text_characters": null, "fps": null, "version": null, "web_search": null, "time_multiplier": 1.0}, "discount": 0.65, "expect_cost": 0.018284}, {"log_id": 4364849, "model": "claude-opus-5-5", "billing_rule": "standard", "rule": {"id": 62, "name": "Claude Opus 5.5计费", "billing_type": "tokens", "prompt_rate": 27.12, "completion_rate": 135.6, "cached_rate": 0, "claude_cache_creation_rate": 33.9, "claude_cache_read_rate": 1.36, "fixed_rate": 0, "duration_rate": 0, "billing_rule": "standard", "pricing_tiers": "[]", "extended_config": "{\"enable_time_multipliers\":false,\"time_multipliers\":[],\"web_search_rate\":67.8}", "is_active": 1, "is_system": 0, "pid": "69135", "pricing_type": "custom", "sort_order": 0, "created_at": "2026-10-13T09:51:08.642277+08:00", "updated_at": "2026-10-13T09:51:08.642277+08:00"}, "usage": {"prompt": 4, "completion": 198, "cached": 662, "total": 202, "has_total_tokens": true}, "features": {"has_video": false, "has_audio": false, "has_image_ref": false, "duration_seconds": null, "resolution": null, "image_count": null, "service_tier": null, "prompt_extend": false, "mode": null, "sound": null, "cache_creation": null, "image_ref_count": null, "size": null, "quality": null, "text_characters": null, "fps": null, "version": null, "web_search": null, "time_multiplier": 1.0}, "discount": 0.65, "expect_cost": 0.018107}, {"log_id": 4364799, "model": "claude-sonnet-5", "billing_rule": "standard", "rule": {"id": 36, "name": "claude-sonnet-5计费", "billing_type": "tokens", "prompt_rate": 13.56, "completion_rate": 67.8, "cached_rate": 0, "claude_cache_creation_rate": 16.95, "claude_cache_read_rate": 1.356, "fixed_rate": 0, "duration_rate": 0, "billing_rule": "standard", "pricing_tiers": "[]", "extended_config": "{\"enable_time_multipliers\":false,\"time_multipliers\":[],\"web_search_rate\":0}", "is_active": 1, "is_system": 0, "pid": "64645", "pricing_type": "custom", "sort_order": 0, "created_at": "2026-09-02T10:43:55.258086+08:00", "updated_at": "2026-09-07T14:52:35.486751+08:00"}, "usage": {"prompt": 37, "completion": 378, "cached": 469, "total": 415, "has_total_tokens": true}, "features": {"has_video": false, "has_audio": false, "has_image_ref": false, "duration_seconds": null, "resolution": null, "image_count": null, "service_tier": null, "prompt_extend": false, "mode": null, "sound": null, "cache_creation": null, "image_ref_count": null, "size": null, "quality": null, "text_characters": null, "fps": null, "version": null, "web_search": null, "time_multiplier": 1.0}, "discount": 1.0, "expect_cost": 0.026766}, {"log_id": 4364598, "model": "GLM-5.3", "billing_rule": "standard", "rule": {"id": 26, "name": "GLM-5.3计费", "billing_type": "tokens", "prompt_rate": 8, "completion_rate": 28, "cached_rate": 2, "claude_cache_creation_rate": 0, "claude_cache_read_rate": 0, "fixed_rate": 0, "duration_rate": 0, "billing_rule": "standard", "pricing_tiers": "[]", "extended_config": "{\"enable_time_multipliers\":false,\"time_multipliers\":[],\"web_search_rate\":10}", "is_active": 1, "is_system": 0, "pid": "61816", "pricing_type": "custom", "sort_order": 0, "created_at": "2026-08-17T15:19:10.645671+08:00", "updated_at": "2026-10-27T15:20:32.078582+08:00"}, "usage": {"prompt": 330951, "completion": 467, "cached": 330816, "total": 331418, "has_total_tokens": true, "image_tokens": 0}, "features": {"has_video": false, "has_audio": false, "has_image_ref": false, "duration_seconds": null, "resolution": null, "image_count": null, "service_tier": null, "prompt_extend": false, "mode": null, "sound": null, "cache_creation": null, "image_ref_count": null, "size": null, "quality": null, "text_characters": null, "fps": null, "version": null, "web_search": null, "time_multiplier": 1.0}, "discount": 0.44, "expect_cost": 0.297347}, {"log_id": 4364585, "model": "GLM-5.3", "billing_rule": "standard", "rule": {"id": 26, "name": "GLM-5.3计费", "billing_type": "tokens", "prompt_rate": 8, "completion_rate": 28, "cached_rate": 2, "claude_cache_creation_rate": 0, "claude_cache_read_rate": 0, "fixed_rate": 0, "duration_rate": 0, "billing_rule": "standard", "pricing_tiers": "[]", "extended_config": "{\"enable_time_multipliers\":false,\"time_multipliers\":[],\"web_search_rate\":10}", "is_active": 1, "is_system": 0, "pid": "61816", "pricing_type": "custom", "sort_order": 0, "created_at": "2026-08-17T15:19:10.645671+08:00", "updated_at": "2026-10-27T15:20:32.078582+08:00"}, "usage": {"prompt": 330857, "completion": 67, "cached": 330752, "total": 330924, "has_total_tokens": true, "image_tokens": 0}, "features": {"has_video": false, "has_audio": false, "has_image_ref": false, "duration_seconds": null, "resolution": null, "image_count": null, "service_tier": null, "prompt_extend": false, "mode": null, "sound": null, "cache_creation": null, "image_ref_count": null, "size": null, "quality": null, "text_characters": null, "fps": null, "version": null, "web_search": null, "time_multiplier": 1.0}, "discount": 0.44, "expect_cost": 0.292257}, {"log_id": 4364571, "model": "GLM-5.3", "billing_rule": "standard", "rule": {"id": 26, "name": "GLM-5.3计费", "billing_type": "tokens", "prompt_rate": 8, "completion_rate": 28, "cached_rate": 2, "claude_cache_creation_rate": 0, "claude_cache_read_rate": 0, "fixed_rate": 0, "duration_rate": 0, "billing_rule": "standard", "pricing_tiers": "[]", "extended_config": "{\"enable_time_multipliers\":false,\"time_multipliers\":[],\"web_search_rate\":10}", "is_active": 1, "is_system": 0, "pid": "61816", "pricing_type": "custom", "sort_order": 0, "created_at": "2026-08-17T15:19:10.645671+08:00", "updated_at": "2026-10-27T15:20:32.078582+08:00"}, "usage": {"prompt": 330778, "completion": 49, "cached": 330624, "total": 330827, "has_total_tokens": true, "image_tokens": 0}, "features": {"has_video": false, "has_audio": false, "has_image_ref": false, "duration_seconds": null, "resolution": null, "image_count": null, "service_tier": null, "prompt_extend": false, "mode": null, "sound": null, "cache_creation": null, "image_ref_count": null, "size": null, "quality": null, "text_characters": null, "fps": null, "version": null, "web_search": null, "time_multiplier": 1.0}, "discount": 0.44, "expect_cost": 0.292095}, {"log_id": 4363242, "model": "gpt-5.6-terra", "billing_rule": "tiered", "rule": {"id": 32, "name": "gpt-5.6-terra计费", "billing_type": "tokens", "prompt_rate": 0, "completion_rate": 0, "cached_rate": 0, "claude_cache_creation_rate": 0, "claude_cache_read_rate": 0, "fixed_rate": 0, "duration_rate": 0, "billing_rule": "tiered", "pricing_tiers": "[{\"cache_write_rate\":0,\"cached_rate\":1.356,\"completion_rate\":81.36,\"enabled\":true,\"max_completion_tokens\":272,\"max_prompt_tokens\":272,\"prompt_rate\":13.56},{\"cache_write_rate\":0,\"cached_rate\":2.712,\"completion_rate\":122.04,\"enabled\":true,\"max_completion_tokens\":1024,\"max_prompt_tokens\":1024,\"prompt_rate\":27.12}]", "extended_config": "{\"enable_time_multipliers\":false,\"time_multipliers\":[],\"web_search_rate\":67.8}", "is_active": 1, "is_system": 0, "pid": "63257", "pricing_type": "custom", "sort_order": 0, "created_at": "2026-08-17T21:22:29.894602+08:00", "updated_at": "2026-10-27T15:49:46.870563+08:00"}, "usage": {"prompt": 7, "completion": 13, "cached": 0, "total": 20, "has_total_tokens": true, "image_tokens": 0}, "features": {"has_video": false, "has_audio": false, "has_image_ref": false, "duration_seconds": null, "resolution": null, "image_count": null, "service_tier": null, "prompt_extend": false, "mode": null, "sound": null, "cache_creation": null, "image_ref_count": null, "size": null, "quality": null, "text_characters": null, "fps": null, "version": null, "web_search": null, "time_multiplier": 1.0}, "discount": 0.45, "expect_cost": 0.000519}, {"log_id": 4363239, "model": "gpt-5.6-sol", "billing_rule": "tiered", "rule": {"id": 33, "name": "gpt-5.6-sol计费", "billing_type": "tokens", "prompt_rate": 0, "completion_rate": 0, "cached_rate": 0, "claude_cache_creation_rate": 0, "claude_cache_read_rate": 0, "fixed_rate": 0, "duration_rate": 0, "billing_rule": "tiered", "pricing_tiers": "[{\"cache_write_rate\":0,\"cached_rate\":2.712,\"completion_rate\":135.6,\"enabled\":true,\"max_completion_tokens\":272,\"max_prompt_tokens\":272,\"prompt_rate\":27.12},{\"cache_write_rate\":0,\"cached_rate\":5.424,\"completion_rate\":203.4,\"enabled\":true,\"max_completion_tokens\":1024,\"max_prompt_tokens\":1024,\"prompt_rate\":54.24}]", "extended_config": "{\"enable_time_multipliers\":false,\"time_multipliers\":[],\"web_search_rate\":67.8}", "is_active": 1, "is_system": 0, "pid": "63667", "pricing_type": "custom", "sort_order": 0, "created_at": "2026-08-17T21:22:51.496406+08:00", "updated_at": "2026-10-27T15:49:35.366166+08:00"}, "usage": {"prompt": 4387, "completion": 12, "cached": 4224, "total": 4399, "has_total_tokens": true, "image_tokens": 0}, "features": {"has_video": false, "has_audio": false, "has_image_ref": false, "duration_seconds": null, "resolution": null, "image_count": null, "service_tier": null, "prompt_extend": false, "mode": null, "sound": null, "cache_creation": null, "image_ref_count": null, "size": null, "quality": null, "text_characters": null, "fps": null, "version": null, "web_search": null, "time_multiplier": 1.0}, "discount": 0.45, "expect_cost": 0.007876}, {"log_id": 4363236, "model": "gpt-5.6-luna", "billing_rule": "tiered", "rule": {"id": 31, "name": "gpt-5.6-luna计费", "billing_type": "tokens", "prompt_rate": 0, "completion_rate": 0, "cached_rate": 0, "claude_cache_creation_rate": 0, "claude_cache_read_rate": 0, "fixed_rate": 0, "duration_rate": 0, "billing_rule": "tiered", "pricing_tiers": "[{\"cache_write_rate\":0,\"cached_rate\":0.1356,\"completion_rate\":8.136,\"enabled\":true,\"max_completion_tokens\":272,\"max_prompt_tokens\":272,\"prompt_rate\":1.356},{\"cache_write_rate\":0,\"cached_rate\":0.2712,\"completion_rate\":12.204,\"enabled\":true,\"max_completion_tokens\":1024,\"max_prompt_tokens\":1024,\"prompt_rate\":2.712}]", "extended_config": "{\"enable_time_multipliers\":false,\"time_multipliers\":[],\"web_search_rate\":67.8}", "is_active": 1, "is_system": 0, "pid": "68712", "pricing_type": "custom", "sort_order": 0, "created_at": "2026-08-17T21:21:56.377109+08:00", "updated_at": "2026-10-27T15:48:32.12566+08:00"}, "usage": {"prompt": 4387, "completion": 14, "cached": 4224, "total": 4401, "has_total_tokens": true, "image_tokens": 0}, "features": {"has_video": false, "has_audio": false, "has_image_ref": false, "duration_seconds": null, "resolution": null, "image_count": null, "service_tier": null, "prompt_extend": false, "mode": null, "sound": null, "cache_creation": null, "image_ref_count": null, "size": null, "quality": null, "text_characters": null, "fps": null, "version": null, "web_search": null, "time_multiplier": 1.0}, "discount": 0.45, "expect_cost": 0.000408}, {"log_id": 4363228, "model": "claude-sonnet-4-6", "billing_rule": "standard", "rule": {"id": 17, "name": "claude-sonnet-4-6计费", "billing_type": "tokens", "prompt_rate": 20.34, "completion_rate": 101.7, "cached_rate": 0, "claude_cache_creation_rate": 2.034, "claude_cache_read_rate": 25.425, "fixed_rate": 0, "duration_rate": 0, "billing_rule": "standard", "pricing_tiers": "[]", "extended_config": "{\"web_search_rate\":0,\"enable_time_multipliers\":false,\"time_multipliers\":[]}", "is_active": 1, "is_system": 0, "pid": "67328", "pricing_type": "custom", "sort_order": 0, "created_at": "2026-08-06T11:52:19.357542+08:00", "updated_at": "2026-08-06T11:52:19.357542+08:00"}, "usage": {"prompt": 12504, "completion": 138, "cached": 15197, "total": 12642, "has_total_tokens": true}, "features": {"has_video": false, "has_audio": false, "has_image_ref": false, "duration_seconds": null, "resolution": null, "image_count": null, "service_tier": null, "prompt_extend": false, "mode": null, "sound": null, "cache_creation": 14982, "image_ref_count": null, "size": null, "quality": null, "text_characters": null, "fps": null, "version": null, "web_search": null, "time_multiplier": 1.0}, "discount": 1.0, "expect_cost": 0.685223}, {"log_id": 4363225, "model": "claude-opus-5", "billing_rule": "standard", "rule": {"id": 37, "name": "claude-opus-5计费", "billing_type": "tokens", "prompt_rate": 33.9, "completion_rate": 169.5, "cached_rate": 0, "claude_cache_creation_rate": 42.375, "claude_cache_read_rate": 3.39, "fixed_rate": 0, "duration_rate": 0, "billing_rule": "standard", "pricing_tiers": "[]", "extended_config": "{\"enable_time_multipliers\":false,\"time_multipliers\":[],\"web_search_rate\":0}", "is_active": 1, "is_system": 0, "pid": "63949", "pricing_type": "custom", "sort_order": 0, "created_at": "2026-09-02T10:44:37.296293+08:00", "updated_at": "2026-09-07T14:52:15.216113+08:00"}, "usage": {"prompt": 33, "completion": 1, "cached": 0, "total": 34, "has_total_tokens": true, "image_tokens": 0}, "features": {"has_video": false, "has_audio": false, "has_image_ref": false, "duration_seconds": null, "resolution": null, "image_count": null, "service_tier": null, "prompt_extend": false, "mode": null, "sound": null, "cache_creation": null, "image_ref_count": null, "size": null, "quality": null, "text_characters": null, "fps": null, "version": null, "web_search": null, "time_multiplier": 1.0}, "discount": 1.0, "expect_cost": 0.001288}, {"log_id": 4363222, "model": "claude-opus-4-8", "billing_rule": "standard", "rule": {"id": 27, "name": "claude-opus计费", "billing_type": "tokens", "prompt_rate": 33.9, "completion_rate": 169.5, "cached_rate": 0, "claude_cache_creation_rate": 42.375, "claude_cache_read_rate": 3.39, "fixed_rate": 0, "duration_rate": 0, "billing_rule": "standard", "pricing_tiers": "[]", "extended_config": "{\"enable_time_multipliers\":false,\"time_multipliers\":[],\"web_search_rate\":0}", "is_active": 1, "is_system": 0, "pid": "68535", "pricing_type": "custom", "sort_order": 0, "created_at": "2026-08-17T15:30:18.359718+08:00", "updated_at": "2026-09-07T14:53:29.01716+08:00"}, "usage": {"prompt": 1351, "completion": 106, "cached": 9854, "total": 1457, "has_total_tokens": true}, "features": {"has_video": false, "has_audio": false, "has_image_ref": false, "duration_seconds": null, "resolution": null, "image_count": null, "service_tier": null, "prompt_extend": false, "mode": null, "sound": null, "cache_creation": null, "image_ref_count": null, "size": null, "quality": null, "text_characters": null, "fps": null, "version": null, "web_search": null, "time_multiplier": 1.0}, "discount": 1.0, "expect_cost": 0.097171}, {"log_id": 4363216, "model": "claude-haiku-4-5", "billing_rule": "tiered", "rule": {"id": 70, "name": "Claude Haiku 4.5计费", "billing_type": "tokens", "prompt_rate": 0, "completion_rate": 0, "cached_rate": 0, "claude_cache_creation_rate": 0, "claude_cache_read_rate": 0, "fixed_rate": 0, "duration_rate": 0, "billing_rule": "tiered", "pricing_tiers": "[{\"cache_write_rate\":0.125,\"cached_rate\":0.01,\"completion_rate\":3.39,\"enabled\":true,\"max_completion_tokens\":100,\"max_prompt_tokens\":100,\"prompt_rate\":0.678},{\"cache_write_rate\":0.625,\"cached_rate\":0.05,\"completion_rate\":16.95,\"enabled\":true,\"max_completion_tokens\":1024,\"max_prompt_tokens\":1024,\"prompt_rate\":3.39}]", "extended_config": "{\"enable_time_multipliers\":false,\"time_multipliers\":[],\"web_search_rate\":67.8}", "is_active": 1, "is_system": 0, "pid": "64509", "pricing_type": "custom", "sort_order": 0, "created_at": "2026-10-23T15:07:47.997183+08:00", "updated_at": "2026-10-27T14:49:18.380703+08:00"}, "usage": {"prompt": 22, "completion": 1, "cached": 0, "total": 23, "has_total_tokens": true, "image_tokens": 0}, "features": {"has_video": false, "has_audio": false, "has_image_ref": false, "duration_seconds": null, "resolution": null, "image_count": null, "service_tier": null, "prompt_extend": false, "mode": null, "sound": null, "cache_creation": null, "image_ref_count": null, "size": null, "quality": null, "text_characters": null, "fps": null, "version": null, "web_search": null, "time_multiplier": 1.0}, "discount": 1.0, "expect_cost": 1.8e-05}, {"log_id": 4363215, "model": "claude-fable-5", "billing_rule": "standard", "rule": {"id": 38, "name": "claude-fable-5计费", "billing_type": "tokens", "prompt_rate": 67.8, "completion_rate": 339, "cached_rate": 0, "claude_cache_creation_rate": 84.75, "claude_cache_read_rate": 6.78, "fixed_rate": 0, "duration_rate": 0, "billing_rule": "standard", "pricing_tiers": "[]", "extended_config": "{\"enable_time_multipliers\":false,\"time_multipliers\":[],\"web_search_rate\":0}", "is_active": 1, "is_system": 0, "pid": "64011", "pricing_type": "custom", "sort_order": 0, "created_at": "2026-09-02T10:45:16.883777+08:00", "updated_at": "2026-09-07T14:51:56.221144+08:00"}, "usage": {"prompt": 33, "completion": 1, "cached": 0, "total": 34, "has_total_tokens": true, "image_tokens": 0}, "features": {"has_video": false, "has_audio": false, "has_image_ref": false, "duration_seconds": null, "resolution": null, "image_count": null, "service_tier": null, "prompt_extend": false, "mode": null, "sound": null, "cache_creation": null, "image_ref_count": null, "size": null, "quality": null, "text_characters": null, "fps": null, "version": null, "web_search": null, "time_multiplier": 1.0}, "discount": 1.0, "expect_cost": 0.002576}, {"log_id": 4363213, "model": "claude-fable-5-1", "billing_rule": "standard", "rule": {"id": 61, "name": "Claude Fable 5.1计费", "billing_type": "tokens", "prompt_rate": 67.8, "completion_rate": 339, "cached_rate": 0, "claude_cache_creation_rate": 84.75, "claude_cache_read_rate": 1.695, "fixed_rate": 0, "duration_rate": 0, "billing_rule": "standard", "pricing_tiers": "[]", "extended_config": "{\"enable_time_multipliers\":false,\"time_multipliers\":[],\"web_search_rate\":67.8}", "is_active": 1, "is_system": 0, "pid": "69062", "pricing_type": "custom", "sort_order": 0, "created_at": "2026-10-13T09:49:37.624474+08:00", "updated_at": "2026-10-13T09:49:48.237771+08:00"}, "usage": {"prompt": 35, "completion": 1, "cached": 0, "total": 36, "has_total_tokens": true, "image_tokens": 0}, "features": {"has_video": false, "has_audio": false, "has_image_ref": false, "duration_seconds": null, "resolution": null, "image_count": null, "service_tier": null, "prompt_extend": false, "mode": null, "sound": null, "cache_creation": null, "image_ref_count": null, "size": null, "quality": null, "text_characters": null, "fps": null, "version": null, "web_search": null, "time_multiplier": 1.0}, "discount": 0.65, "expect_cost": 0.001763}, {"log_id": 4359590, "model": "glm-5-3-flash", "billing_rule": "standard", "rule": {"id": 52, "name": "GLM-5.3-Flash计费", "billing_type": "tokens", "prompt_rate": 0.8, "completion_rate": 2.8, "cached_rate": 0.23, "claude_cache_creation_rate": 0, "claude_cache_read_rate": 0, "fixed_rate": 0, "duration_rate": 0, "billing_rule": "standard", "pricing_tiers": "[]", "extended_config": "{\"enable_time_multipliers\":false,\"time_multipliers\":[],\"web_search_rate\":10}", "is_active": 1, "is_system": 0, "pid": "64115", "pricing_type": "custom", "sort_order": 0, "created_at": "2026-09-22T14:40:51.983891+08:00", "updated_at": "2026-10-27T15:22:33.417224+08:00"}, "usage": {"prompt": 156092, "completion": 277, "cached": 0, "total": 156369, "has_total_tokens": true, "image_tokens": 0}, "features": {"has_video": false, "has_audio": false, "has_image_ref": false, "duration_seconds": null, "resolution": null, "image_count": null, "service_tier": null, "prompt_extend": false, "mode": null, "sound": null, "cache_creation": null, "image_ref_count": null, "size": null, "quality": null, "text_characters": null, "fps": null, "version": null, "web_search": null, "time_multiplier": 1.0}, "discount": 0.66, "expect_cost": 0.082928}, {"log_id": 4359552, "model": "gpt-5.6-sol", "billing_rule": "tiered", "rule": {"id": 33, "name": "gpt-5.6-sol计费", "billing_type": "tokens", "prompt_rate": 0, "completion_rate": 0, "cached_rate": 0, "claude_cache_creation_rate": 0, "claude_cache_read_rate": 0, "fixed_rate": 0, "duration_rate": 0, "billing_rule": "tiered", "pricing_tiers": "[{\"cache_write_rate\":0,\"cached_rate\":2.712,\"completion_rate\":135.6,\"enabled\":true,\"max_completion_tokens\":272,\"max_prompt_tokens\":272,\"prompt_rate\":27.12},{\"cache_write_rate\":0,\"cached_rate\":5.424,\"completion_rate\":203.4,\"enabled\":true,\"max_completion_tokens\":1024,\"max_prompt_tokens\":1024,\"prompt_rate\":54.24}]", "extended_config": "{\"enable_time_multipliers\":false,\"time_multipliers\":[],\"web_search_rate\":67.8}", "is_active": 1, "is_system": 0, "pid": "63667", "pricing_type": "custom", "sort_order": 0, "created_at": "2026-08-17T21:22:51.496406+08:00", "updated_at": "2026-10-27T15:49:35.366166+08:00"}, "usage": {"prompt": 4389, "completion": 5, "cached": 4224, "total": 4394, "has_total_tokens": true, "image_tokens": 0}, "features": {"has_video": false, "has_audio": false, "has_image_ref": false, "duration_seconds": null, "resolution": null, "image_count": null, "service_tier": null, "prompt_extend": false, "mode": null, "sound": null, "cache_creation": null, "image_ref_count": null, "size": null, "quality": null, "text_characters": null, "fps": null, "version": null, "web_search": null, "time_multiplier": 1.0}, "discount": 1.0, "expect_cost": 0.016608}, {"log_id": 4359550, "model": "gpt-5.6-terra", "billing_rule": "tiered", "rule": {"id": 32, "name": "gpt-5.6-terra计费", "billing_type": "tokens", "prompt_rate": 0, "completion_rate": 0, "cached_rate": 0, "claude_cache_creation_rate": 0, "claude_cache_read_rate": 0, "fixed_rate": 0, "duration_rate": 0, "billing_rule": "tiered", "pricing_tiers": "[{\"cache_write_rate\":0,\"cached_rate\":1.356,\"completion_rate\":81.36,\"enabled\":true,\"max_completion_tokens\":272,\"max_prompt_tokens\":272,\"prompt_rate\":13.56},{\"cache_write_rate\":0,\"cached_rate\":2.712,\"completion_rate\":122.04,\"enabled\":true,\"max_completion_tokens\":1024,\"max_prompt_tokens\":1024,\"prompt_rate\":27.12}]", "extended_config": "{\"enable_time_multipliers\":false,\"time_multipliers\":[],\"web_search_rate\":67.8}", "is_active": 1, "is_system": 0, "pid": "63257", "pricing_type": "custom", "sort_order": 0, "created_at": "2026-08-17T21:22:29.894602+08:00", "updated_at": "2026-10-27T15:49:46.870563+08:00"}, "usage": {"prompt": 9, "completion": 5, "cached": 0, "total": 14, "has_total_tokens": true, "image_tokens": 0}, "features": {"has_video": false, "has_audio": false, "has_image_ref": false, "duration_seconds": null, "resolution": null, "image_count": null, "service_tier": null, "prompt_extend": false, "mode": null, "sound": null, "cache_creation": null, "image_ref_count": null, "size": null, "quality": null, "text_characters": null, "fps": null, "version": null, "web_search": null, "time_multiplier": 1.0}, "discount": 1.0, "expect_cost": 0.000529}, {"log_id": 4359546, "model": "gpt-5.6-luna", "billing_rule": "tiered", "rule": {"id": 31, "name": "gpt-5.6-luna计费", "billing_type": "tokens", "prompt_rate": 0, "completion_rate": 0, "cached_rate": 0, "claude_cache_creation_rate": 0, "claude_cache_read_rate": 0, "fixed_rate": 0, "duration_rate": 0, "billing_rule": "tiered", "pricing_tiers": "[{\"cache_write_rate\":0,\"cached_rate\":0.1356,\"completion_rate\":8.136,\"enabled\":true,\"max_completion_tokens\":272,\"max_prompt_tokens\":272,\"prompt_rate\":1.356},{\"cache_write_rate\":0,\"cached_rate\":0.2712,\"completion_rate\":12.204,\"enabled\":true,\"max_completion_tokens\":1024,\"max_prompt_tokens\":1024,\"prompt_rate\":2.712}]", "extended_config": "{\"enable_time_multipliers\":false,\"time_multipliers\":[],\"web_search_rate\":67.8}", "is_active": 1, "is_system": 0, "pid": "68712", "pricing_type": "custom", "sort_order": 0, "created_at": "2026-08-17T21:21:56.377109+08:00", "updated_at": "2026-10-27T15:48:32.12566+08:00"}, "usage": {"prompt": 4389, "completion": 5, "cached": 4224, "total": 4394, "has_total_tokens": true, "image_tokens": 0}, "features": {"has_video": false, "has_audio": false, "has_image_ref": false, "duration_seconds": null, "resolution": null, "image_count": null, "service_tier": null, "prompt_extend": false, "mode": null, "sound": null, "cache_creation": null, "image_ref_count": null, "size": null, "quality": null, "text_characters": null, "fps": null, "version": null, "web_search": null, "time_multiplier": 1.0}, "discount": 1.0, "expect_cost": 0.000837}, {"log_id": 4359542, "model": "claude-sonnet-4-6", "billing_rule": "standard", "rule": {"id": 17, "name": "claude-sonnet-4-6计费", "billing_type": "tokens", "prompt_rate": 20.34, "completion_rate": 101.7, "cached_rate": 0, "claude_cache_creation_rate": 2.034, "claude_cache_read_rate": 25.425, "fixed_rate": 0, "duration_rate": 0, "billing_rule": "standard", "pricing_tiers": "[]", "extended_config": "{\"web_search_rate\":0,\"enable_time_multipliers\":false,\"time_multipliers\":[]}", "is_active": 1, "is_system": 0, "pid": "67328", "pricing_type": "custom", "sort_order": 0, "created_at": "2026-08-06T11:52:19.357542+08:00", "updated_at": "2026-08-06T11:52:19.357542+08:00"}, "usage": {"prompt": 11, "completion": 2, "cached": 60, "total": 13, "has_total_tokens": true}, "features": {"has_video": false, "has_audio": false, "has_image_ref": false, "duration_seconds": null, "resolution": null, "image_count": null, "service_tier": null, "prompt_extend": false, "mode": null, "sound": null, "cache_creation": 5, "image_ref_count": null, "size": null, "quality": null, "text_characters": null, "fps": null, "version": null, "web_search": null, "time_multiplier": 1.0}, "discount": 1.0, "expect_cost": 0.001963}, {"log_id": 4359532, "model": "claude-haiku-4-5", "billing_rule": "tiered", "rule": {"id": 70, "name": "Claude Haiku 4.5计费", "billing_type": "tokens", "prompt_rate": 0, "completion_rate": 0, "cached_rate": 0, "claude_cache_creation_rate": 0, "claude_cache_read_rate": 0, "fixed_rate": 0, "duration_rate": 0, "billing_rule": "tiered", "pricing_tiers": "[{\"cache_write_rate\":0.125,\"cached_rate\":0.01,\"completion_rate\":3.39,\"enabled\":true,\"max_completion_tokens\":100,\"max_prompt_tokens\":100,\"prompt_rate\":0.678},{\"cache_write_rate\":0.625,\"cached_rate\":0.05,\"completion_rate\":16.95,\"enabled\":true,\"max_completion_tokens\":1024,\"max_prompt_tokens\":1024,\"prompt_rate\":3.39}]", "extended_config": "{\"enable_time_multipliers\":false,\"time_multipliers\":[],\"web_search_rate\":67.8}", "is_active": 1, "is_system": 0, "pid": "64509", "pricing_type": "custom", "sort_order": 0, "created_at": "2026-10-23T15:07:47.997183+08:00", "updated_at": "2026-10-27T14:49:18.380703+08:00"}, "usage": {"prompt": 22, "completion": 1, "cached": 0, "total": 23, "has_total_tokens": true, "image_tokens": 0}, "features": {"has_video": false, "has_audio": false, "has_image_ref": false, "duration_seconds": null, "resolution": null, "image_count": null, "service_tier": null, "prompt_extend": false, "mode": null, "sound": null, "cache_creation": null, "image_ref_count": null, "size": null, "quality": null, "text_characters": null, "fps": null, "version": null, "web_search": null, "time_multiplier": 1.0}, "discount": 1.0, "expect_cost": 1.8e-05}]"#;
+
+    /// 生产真实账单回放：把线上 billing_rules + 日志用量/特征/折扣喂给新 compute_cost，
+    /// 断言金额与线上已收 cost 逐分一致（验证存量计费不被本次迁移改变）。
+    #[test]
+    fn production_bills_replay_identical() {
+        let fixtures: Vec<Value> = serde_json::from_str(FIXTURES).expect("fixture 解析失败");
+        let mut ok = 0usize;
+        let mut fails: Vec<String> = Vec::new();
+        for f in &fixtures {
+            let rule: crate::models::BillingRule =
+                serde_json::from_value(f["rule"].clone()).expect("rule 反序列化失败");
+            let u = &f["usage"];
+            let usage = UsageTokens {
+                prompt: u["prompt"].as_i64().unwrap_or(0) as i32,
+                completion: u["completion"].as_i64().unwrap_or(0) as i32,
+                cached: u["cached"].as_i64().unwrap_or(0) as i32,
+                total: u["total"].as_i64().unwrap_or(0) as i32,
+                has_total_tokens: u["has_total_tokens"].as_bool().unwrap_or(false),
+                image_tokens: u["image_tokens"].as_i64().unwrap_or(0) as i32,
+                ..Default::default()
+            };
+            let features: ExtractedFeatures =
+                serde_json::from_value(f["features"].clone()).unwrap_or_default();
+            let discount = f["discount"].as_f64().unwrap_or(1.0);
+            let expect = f["expect_cost"].as_f64().unwrap_or(0.0);
+            let (cost, detail) = compute_cost(None, Some(&rule), &usage, discount, &features);
+            if (cost - expect).abs() < 1e-6 {
+                ok += 1;
+            } else {
+                fails.push(format!(
+                    "log_id={} model={} rule={} expect={} got={} detail={}",
+                    f["log_id"], f["model"], f["billing_rule"], expect, cost, detail
+                ));
+            }
+        }
+        eprintln!("生产账单回放: {} 条一致, {} 条不一致", ok, fails.len());
+        assert!(fails.is_empty(), "存量金额发生变化:\n{}", fails.join("\n"));
+    }
 }

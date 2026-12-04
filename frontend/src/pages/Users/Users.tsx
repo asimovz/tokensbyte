@@ -11,12 +11,13 @@ import MobileCardList, { MobileCard, CardRow, CardActions } from '../../componen
 import ModelSelector from '../../components/ModelSelector';
 import WalletBalanceDisplay from '../../components/WalletBalanceDisplay';
 import WalletDetailsView from '../../components/WalletDetailsView';
+import UserModelsDrawer from '../../components/UserModelsDrawer';
 import UserKycFormFields, {
   kycToFormValues,
   formValuesToKycPayload,
   KYC_STATUS_META,
 } from '../../components/UserKycFormFields';
-import { PlusOutlined, EditOutlined, DeleteOutlined, UserOutlined, SyncOutlined, WalletOutlined, LoginOutlined, ArrowLeftOutlined, CloseOutlined, SearchOutlined } from '@ant-design/icons';
+import { PlusOutlined, EditOutlined, DeleteOutlined, UserOutlined, SyncOutlined, WalletOutlined, LoginOutlined, ArrowLeftOutlined, CloseOutlined, SearchOutlined, AppstoreOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import { useLocation } from 'react-router-dom';
 import request from '../../utils/request';
@@ -94,7 +95,107 @@ const { useBreakpoint } = Grid;
 // Helper: check if email is a real user-bound email (not a placeholder)
 const isRealEmail = (email?: string) => !!email && !email.endsWith('@tokensbyte.local');
 
-/** 模型折扣 Tag：悬停一眼看全模型名与倍率（沿用早期友好布局） */
+const getModelGroupKey = (m: any) => `${m?.model_id ?? ''}::${m?.type_id ?? 0}`;
+
+interface DiscountGroup {
+  key: string;
+  model_id: string;
+  name: string;
+  models: any[];
+  mids: string[];
+  value?: number;
+  conflict: boolean;
+  siteDiscountMin: number | null;
+  savedMids: string[];
+  missingSavedMids: string[];
+  changedSavedMids: string[];
+}
+
+const parseModelDiscounts = (raw?: string | null): Record<string, number> => {
+  try {
+    return raw ? JSON.parse(raw) : {};
+  } catch {
+    return {};
+  }
+};
+
+function buildDiscountGroups(
+  selectedMids: string[],
+  models: any[],
+  discountMap: Record<string, number>,
+  savedMap: Record<string, number>,
+): DiscountGroup[] {
+  const activeByGroup = new Map<string, any[]>();
+  (models || []).filter((m: any) => m?.is_active !== 0).forEach((m: any) => {
+    const key = getModelGroupKey(m);
+    if (!activeByGroup.has(key)) activeByGroup.set(key, []);
+    activeByGroup.get(key)!.push(m);
+  });
+
+  const groups = new Map<string, DiscountGroup>();
+  selectedMids.forEach((mid) => {
+    const model = (models || []).find((m: any) => m.mid === mid);
+    const key = model ? getModelGroupKey(model) : `unknown::${mid}`;
+    if (groups.has(key)) return;
+    const siblings = model ? (activeByGroup.get(key) || [model]) : [{ mid, name: mid, model_id: mid, is_active: 1 }];
+    groups.set(key, {
+      key,
+      model_id: model?.model_id || mid,
+      // 组标题用 model_id：同组变体名会随命中顺序漂移
+      name: model?.model_id || mid,
+      models: siblings,
+      mids: Array.from(new Set(siblings.map((m: any) => m.mid))),
+      conflict: false,
+      siteDiscountMin: null,
+      savedMids: [],
+      missingSavedMids: [],
+      changedSavedMids: [],
+    });
+  });
+
+  const result = Array.from(groups.values());
+  result.forEach((group) => {
+    const unique = Array.from(new Set(
+      group.mids
+        .map((mid) => discountMap[mid])
+        .filter((v) => v !== undefined && v !== null) as number[],
+    ));
+    group.value = unique.length === 1 ? unique[0] : undefined;
+    group.conflict = unique.length > 1;
+    const limits = group.models
+      .filter((m: any) => m.site_discount_enabled && typeof m.site_discount === 'number')
+      .map((m: any) => m.site_discount as number);
+    group.siteDiscountMin = limits.length ? Math.max(...limits) : null;
+    group.savedMids = group.mids.filter((mid) => savedMap[mid] !== undefined);
+    group.missingSavedMids = group.mids.filter((mid) => savedMap[mid] === undefined);
+    group.changedSavedMids = group.savedMids.filter((mid) => {
+      const cur = discountMap[mid];
+      const old = savedMap[mid];
+      return cur !== undefined && cur !== null && old !== undefined && Math.abs(cur - old) > 1e-9;
+    });
+  });
+  return result.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+function expandMidsToGroups(selectedMids: string[], models: any[]): string[] {
+  const activeByGroup = new Map<string, string[]>();
+  (models || []).filter((m: any) => m?.is_active !== 0).forEach((m: any) => {
+    const key = getModelGroupKey(m);
+    if (!activeByGroup.has(key)) activeByGroup.set(key, []);
+    activeByGroup.get(key)!.push(m.mid);
+  });
+  const out = new Set<string>();
+  selectedMids.forEach((mid) => {
+    out.add(mid);
+    const model = (models || []).find((m: any) => m.mid === mid);
+    if (model) {
+      (activeByGroup.get(getModelGroupKey(model)) || [mid]).forEach((m: string) => out.add(m));
+    }
+  });
+  return Array.from(out);
+}
+
+/** 模型折扣 Tag：悬停按逻辑模型分组显示倍率，变体数不再重复占行 */
 function ModelDiscountHoverTag({
   modelDiscounts,
   models,
@@ -104,21 +205,25 @@ function ModelDiscountHoverTag({
   models: any[];
   compact?: boolean;
 }) {
-  let entries: [string, number][] = [];
-  try {
-    if (modelDiscounts) entries = Object.entries(JSON.parse(modelDiscounts));
-  } catch { /* ignore */ }
+  const saved = parseModelDiscounts(modelDiscounts);
+  const entries = Object.entries(saved);
   if (!entries.length) return null;
+  const groups = buildDiscountGroups(entries.map(([mid]) => mid), models, saved, saved);
 
   const tip = (
     <div style={{ maxHeight: 260, overflowY: 'auto' }}>
-      {entries.map(([mid, discount]) => {
-        const name = models.find((m) => m.mid === mid)?.name || mid;
+      {groups.map((group) => {
+        const valueText = group.conflict
+          ? Array.from(new Set(group.mids.map((mid) => saved[mid]).filter((v) => v !== undefined))).sort((a, b) => a - b).map((v) => `${v}x`).join(' / ')
+          : `${group.value ?? '—'}x`;
         return (
-          <div key={mid} style={{ display: 'flex', justifyContent: 'space-between', gap: 16, padding: '2px 0', fontSize: 12 }}>
-            <span style={{ opacity: 0.85 }}>{name}</span>
-            <span style={{ fontWeight: 500, flexShrink: 0, color: discount < 1 ? '#52c41a' : discount > 1 ? '#ff4d4f' : undefined }}>
-              {discount}x
+          <div key={group.key} style={{ display: 'flex', justifyContent: 'space-between', gap: 16, padding: '2px 0', fontSize: 12 }}>
+            <span style={{ opacity: 0.85 }}>
+              {group.name}
+              {group.mids.length > 1 && <span style={{ opacity: 0.65, marginLeft: 4 }}>（{group.mids.length} 个变体）</span>}
+            </span>
+            <span style={{ fontWeight: 500, flexShrink: 0, color: group.value !== undefined && group.value < 1 ? '#52c41a' : group.value !== undefined && group.value > 1 ? '#ff4d4f' : undefined }}>
+              {valueText}
             </span>
           </div>
         );
@@ -129,7 +234,7 @@ function ModelDiscountHoverTag({
   return (
     <Tooltip title={tip} placement="right" overlayStyle={{ maxWidth: 360 }}>
       <Tag color="orange" style={{ alignSelf: 'flex-start', marginTop: compact ? 0 : 4, marginInlineEnd: 0, fontSize: 11, cursor: 'default', padding: '0 6px', lineHeight: '20px' }}>
-        {compact ? `已设(${entries.length})` : `模型折扣(${entries.length})`}
+        {compact ? `已设(${groups.length})` : `模型折扣(${groups.length})`}
       </Tag>
     </Tooltip>
   );
@@ -212,6 +317,9 @@ const Users: React.FC = () => {
   const rechargeActionType = Form.useWatch('actionType', rechargeForm);
   const rechargeWalletType = Form.useWatch('walletType', rechargeForm) || 'system';
 
+  // ── 可访问模型抽屉状态 ──
+  const [modelsDrawerUser, setModelsDrawerUser] = useState<User | null>(null);
+
   // ── 钱包明细弹窗状态 ──
   const [walletDetailUser, setWalletDetailUser] = useState<User | null>(null);
   const [walletRecharges, setWalletRecharges] = useState<any[]>([]);
@@ -226,6 +334,113 @@ const Users: React.FC = () => {
   const [discountMap, setDiscountMap] = useState<Record<string, number>>({});
   /** 已选用于设置折扣的模型 mid 列表 */
   const [discountMids, setDiscountMids] = useState<string[]>([]);
+  /** 该客户按其等级在启用渠道里实际能命中的模型行（与计费选渠同源，只读）；渠道标签用它，预置只取 channels 中含 match=level 的行 */
+  const [reachableList, setReachableList] = useState<any[]>([]);
+  const [reachableLoading, setReachableLoading] = useState(false);
+  const [reachableFailed, setReachableFailed] = useState(false);
+  /** 最近一次预置请求属于哪个用户；弹窗切换时丢弃迟到的响应 */
+  const reachableReqRef = React.useRef<string>('');
+  const reachableByMid = useMemo(() => {
+    const map: Record<string, any> = {};
+    for (const item of reachableList) map[item.mid] = item;
+    return map;
+  }, [reachableList]);
+  const presetRowCount = useMemo(
+    () => discountMids.filter((mid) => reachableByMid[mid]?.channels?.some((ch: any) => ch.match === 'level')).length,
+    [discountMids, reachableByMid],
+  );
+  // ── 折扣预约（口径 v2：首次即时、修改走预约）；本列表兼折扣变更台账 ──
+  const [discountSchedules, setDiscountSchedules] = useState<any[]>([]);
+  const [schedLoading, setSchedLoading] = useState(false);
+  const [schedSaving, setSchedSaving] = useState(false);
+  const [schedModel, setSchedModel] = useState<string | undefined>(undefined);
+  const [schedDiscount, setSchedDiscount] = useState<number>(0.7);
+  const [schedDate, setSchedDate] = useState<any>(dayjs().add(1, 'day'));
+  const discountGroupSyncedRef = React.useRef<string>('');
+  const savedDiscountMap = useMemo(() => parseModelDiscounts(editingUser?.model_discounts), [editingUser]);
+  const discountGroups = useMemo(
+    () => buildDiscountGroups(discountMids, availableModels, discountMap, savedDiscountMap),
+    [discountMids, availableModels, discountMap, savedDiscountMap],
+  );
+  const discountScheduleGroups = useMemo(
+    () => buildDiscountGroups(Object.keys(savedDiscountMap), availableModels, savedDiscountMap, savedDiscountMap),
+    [savedDiscountMap, availableModels],
+  );
+
+  const handleDiscountMidsChange = (mids: string[]) => {
+    const expanded = expandMidsToGroups(mids, availableModels);
+    setDiscountMids(expanded);
+    setDiscountMap((prev) => {
+      const next: Record<string, number> = {};
+      expanded.forEach((mid) => {
+        if (prev[mid] !== undefined && prev[mid] !== null) next[mid] = prev[mid];
+      });
+      const groups = buildDiscountGroups(expanded, availableModels, next, savedDiscountMap);
+      groups.forEach((group) => {
+        const unique = Array.from(new Set(
+          group.mids
+            .map((mid) => next[mid] ?? savedDiscountMap[mid])
+            .filter((v) => v !== undefined && v !== null) as number[],
+        ));
+        if (unique.length === 1) {
+          group.mids.forEach((mid) => {
+            if (next[mid] === undefined) next[mid] = unique[0];
+          });
+        }
+      });
+      return next;
+    });
+  };
+
+  useEffect(() => {
+    if (!editingUser || availableModels.length === 0) return;
+    if (discountGroupSyncedRef.current === editingUser.id) return;
+    discountGroupSyncedRef.current = editingUser.id;
+    const nextMids = expandMidsToGroups(discountMids, availableModels);
+    const nextMap: Record<string, number> = {};
+    nextMids.forEach((mid) => {
+      if (discountMap[mid] !== undefined && discountMap[mid] !== null) nextMap[mid] = discountMap[mid];
+    });
+    const groups = buildDiscountGroups(nextMids, availableModels, nextMap, savedDiscountMap);
+    groups.forEach((group) => {
+      const unique = Array.from(new Set(
+        group.mids
+          .map((mid) => nextMap[mid] ?? savedDiscountMap[mid])
+          .filter((v) => v !== undefined && v !== null) as number[],
+      ));
+      if (unique.length === 1) {
+        group.mids.forEach((mid) => {
+          if (nextMap[mid] === undefined) nextMap[mid] = unique[0];
+        });
+      }
+    });
+    setDiscountMids(nextMids);
+    setDiscountMap(nextMap);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editingUser, availableModels]);
+
+  const handleDiscountGroupChange = (groupKey: string, value: number | null) => {
+    const group = discountGroups.find((g) => g.key === groupKey);
+    if (!group) return;
+    const nextValue = value ?? 1;
+    setDiscountMap((prev) => {
+      const next = { ...prev };
+      group.mids.forEach((mid) => { next[mid] = nextValue; });
+      return next;
+    });
+  };
+
+  const handleRemoveDiscountGroup = (groupKey: string) => {
+    const group = discountGroups.find((g) => g.key === groupKey);
+    if (!group) return;
+    const removed = new Set(group.mids);
+    setDiscountMids((prev) => prev.filter((mid) => !removed.has(mid)));
+    setDiscountMap((prev) => {
+      const next = { ...prev };
+      removed.forEach((mid) => { delete next[mid]; });
+      return next;
+    });
+  };
 
   // ── 等级变更历史 ──
   const [levelLogs, setLevelLogs] = useState<any[]>([]);
@@ -349,8 +564,12 @@ const Users: React.FC = () => {
     form.resetFields();
     form.setFieldsValue({ role: targetRole, is_active: 1, balance: 0, gift_balance: 0, user_group: 'default' });
     // 清空模型折扣状态
+    discountGroupSyncedRef.current = '';
     setDiscountMap({});
     setDiscountMids([]);
+    setReachableList([]);
+    setReachableFailed(false);
+    reachableReqRef.current = '';
     setUserKyc(null);
     setIsModalVisible(true);
   };
@@ -366,6 +585,125 @@ const Users: React.FC = () => {
         setUserKyc(null);
       })
       .finally(() => setKycLoading(false));
+  };
+
+  // ── 折扣预约：列表加载 / 提交 / 取消 ──
+  /** 接口取「该客户可命中的模型行」用于渠道标签；预置只取 channels 中含 match=level（显式绑定该等级）的行。
+   *  判据全在后端 `/users/{id}/models`：启用渠道 + 等级双键（user_group 与等级 ID 两种历史写法都认）
+   *  + exclude 命中即排除 + 模型 is_active=1，不看额度耗尽 / 熔断 / 预设禁用。 */
+  const fetchReachableModels = (userId: string): Promise<{ mids: string[]; failed: boolean }> => {
+    setReachableLoading(true);
+    setReachableFailed(false);
+    return (request.get(`/users/${userId}/models`) as unknown as Promise<{ data: any[] }>)
+      .then((res) => {
+        if (reachableReqRef.current !== userId) return { mids: [], failed: false };
+        const list = res?.data || [];
+        setReachableList(list);
+        const levelRows = list.filter((it: any) => it.channels?.some((ch: any) => ch.match === 'level'));
+        return { mids: levelRows.map((it: any) => String(it.mid)), failed: false };
+      })
+      .catch(() => {
+        if (reachableReqRef.current === userId) setReachableFailed(true);
+        return { mids: [], failed: true };
+      })
+      .finally(() => {
+        if (reachableReqRef.current === userId) setReachableLoading(false);
+      });
+  };
+
+  /** 「重新预置」= 并集：只补没列进来的行，已有行与已填的折扣值一律不动。 */
+  const handleReapplyPreset = () => {
+    if (!editingUser) return;
+    reachableReqRef.current = editingUser.id;
+    fetchReachableModels(editingUser.id).then(({ mids, failed }) => {
+      if (failed) {
+        message.warning('预置获取失败，仍可手动选择模型');
+        return;
+      }
+      if (mids.length === 0) {
+        message.info('该客户等级没有显式绑定的模型');
+        return;
+      }
+      const expanded = expandMidsToGroups(mids, availableModels);
+      const added = expanded.filter((mid) => !discountMids.includes(mid));
+      if (added.length === 0) {
+        message.info('该客户等级绑定的模型变体已全部在已选列表中');
+        return;
+      }
+      handleDiscountMidsChange([...discountMids, ...added]);
+      message.success(`补齐 ${added.length} 个变体；原有 ${discountMids.length} 行及其折扣值未改动`);
+    });
+  };
+
+  const loadDiscountSchedules = (userId: string) => {
+    setSchedLoading(true);
+    (request.get(`/users/${userId}/discount-schedules`) as unknown as Promise<{ data: any[] }>)
+      .then((res) => setDiscountSchedules(res.data || []))
+      .catch(() => setDiscountSchedules([]))
+      .finally(() => setSchedLoading(false));
+  };
+
+  /** 预约候选 = 该用户 `model_discounts` 里已有折扣键的逻辑模型。
+   *  以已落库的 JSON 为准（与 `PUT /users/{id}` 的服务端拦截同一判据）：首次配置的模型走上方即时编辑，不进这里。 */
+  const discountModelOptions = useMemo(() => {
+    return discountScheduleGroups.map((group) => {
+      const unique = Array.from(new Set(
+        group.mids.map((mid) => savedDiscountMap[mid]).filter((v) => v !== undefined) as number[],
+      ));
+      const current = unique.length === 1 ? `${unique[0]}x` : '当前值不一致';
+      return {
+        value: group.key,
+        label: `${group.model_id} · ${group.mids.length} 个变体 · ${current}`,
+      };
+    });
+  }, [discountScheduleGroups, savedDiscountMap]);
+
+  const handleAddSchedule = async () => {
+    if (!editingUser || !schedModel) {
+      message.warning('请先选择要预约修改的模型（下拉只列已配置折扣的逻辑模型）');
+      return;
+    }
+    const group = discountScheduleGroups.find((g) => g.key === schedModel);
+    const mids = group?.mids || [];
+    if (mids.length === 0) {
+      message.warning('没有找到该模型的可预约变体');
+      return;
+    }
+    if (!(schedDiscount > 0) || schedDiscount > 2) {
+      message.warning('折扣倍率必须大于 0 且不超过 2');
+      return;
+    }
+    const eff = schedDate && dayjs.isDayjs(schedDate) ? schedDate.format('YYYY-MM-DD') : '';
+    if (!eff || !schedDate.isAfter(dayjs(), 'day')) {
+      message.warning('预约生效日必须晚于今天；今天就要改，请先删除该模型的折扣再重新设置');
+      return;
+    }
+    setSchedSaving(true);
+    try {
+      await request.post(`/users/${editingUser.id}/discount-schedules`, {
+        model_mid: mids[0],
+        model_mids: mids,
+        discount: schedDiscount,
+        effective_date: eff,
+      });
+      message.success(`已预约 ${mids.length} 个变体：${eff} 00:00（站点时区）起按 ${schedDiscount}x 生效`);
+      loadDiscountSchedules(editingUser.id);
+    } catch (e) {
+      console.error(e);
+    } finally {
+      setSchedSaving(false);
+    }
+  };
+
+  const handleCancelSchedule = async (scheduleId: number) => {
+    if (!editingUser) return;
+    try {
+      await request.delete(`/discount-schedules/${scheduleId}`);
+      message.success('预约已取消');
+      loadDiscountSchedules(editingUser.id);
+    } catch (e) {
+      console.error(e);
+    }
   };
 
   const handleEdit = (record: User) => {
@@ -384,9 +722,23 @@ const Users: React.FC = () => {
       password: '', // Don't show password
     });
     // 初始化模型折扣数据
-    const md: Record<string, number> = record.model_discounts ? (() => { try { return JSON.parse(record.model_discounts); } catch { return {}; } })() : {};
+    const md: Record<string, number> = parseModelDiscounts(record.model_discounts);
+    discountGroupSyncedRef.current = '';
     setDiscountMap(md);
     setDiscountMids(Object.keys(md));
+    setReachableList([]);
+    setReachableFailed(false);
+    reachableReqRef.current = record.id;
+    if (Object.keys(md).length === 0 && !isAdminPage) {
+      fetchReachableModels(record.id).then(({ mids }) => {
+        // 预置返回前运营已手动加了模型，就不覆盖他的选择
+        setDiscountMids((prev) => (prev.length === 0 ? mids : prev));
+      });
+    }
+    // 折扣台账随用户切换先清空再拉，避免看到上一个用户的预约记录
+    setDiscountSchedules([]);
+    setSchedModel(undefined);
+    loadDiscountSchedules(record.id);
     if (!isAdminPage) {
       loadUserKyc(record.id);
     } else {
@@ -456,11 +808,28 @@ const Users: React.FC = () => {
           'company_name', 'business_license_url', 'tax_registration_url', 'legal_notarization_url',
           'validity_type', 'expire_at', 'reject_reason', 'admin_remark',
         ].forEach((k) => { delete payload[k]; });
-        // 保存模型折扣：仅保留已设置折扣值的模型
+        // 保存模型折扣：按逻辑模型分组校验，提交时同步该组全部变体
+        for (const group of discountGroups) {
+          const missing = group.mids.filter((mid) => discountMap[mid] === undefined || discountMap[mid] === null);
+          if (missing.length > 0) {
+            message.warning(`模型「${group.name}」还有 ${missing.length} 个变体未填写折扣`);
+            return;
+          }
+          if (group.conflict) {
+            message.warning(`模型「${group.name}」的变体折扣不一致，请先按模型统一`);
+            return;
+          }
+          if (group.changedSavedMids.length > 0) {
+            message.warning(`模型「${group.name}」已有折扣，不能当场改值；请使用下方预约生效`);
+            return;
+          }
+        }
         const validDiscounts: Record<string, number> = {};
-        for (const mid of discountMids) {
-          if (discountMap[mid] !== undefined && discountMap[mid] !== null) {
-            validDiscounts[mid] = discountMap[mid];
+        for (const group of discountGroups) {
+          for (const mid of group.mids) {
+            if (discountMap[mid] !== undefined && discountMap[mid] !== null) {
+              validDiscounts[mid] = discountMap[mid];
+            }
           }
         }
         payload.model_discounts = Object.keys(validDiscounts).length > 0 ? JSON.stringify(validDiscounts) : '';
@@ -699,6 +1068,12 @@ const Users: React.FC = () => {
               title="登录此用户"
             />
           )}
+          <Button
+            icon={<AppstoreOutlined />}
+            style={{ color: '#722ed1', borderColor: '#722ed1' }}
+            onClick={() => setModelsDrawerUser(record)}
+            title="可访问模型"
+          />
           <Button icon={<EditOutlined />} onClick={() => handleEdit(record)} />
           {canDeleteRow(record) && (
             <Popconfirm title={t('common.confirm_delete')} onConfirm={() => handleDelete(record.id)}>
@@ -908,6 +1283,7 @@ const Users: React.FC = () => {
                   {!isAdminPage && (
                     <Button size="small" icon={<LoginOutlined />} style={{ color: '#1677ff', borderColor: '#1677ff' }} onClick={() => handleImpersonate(record)} title="登录此用户" />
                   )}
+                  <Button size="small" icon={<AppstoreOutlined />} style={{ color: '#722ed1', borderColor: '#722ed1' }} onClick={() => setModelsDrawerUser(record)} title="可访问模型" />
                   <Button size="small" icon={<EditOutlined />} onClick={() => handleEdit(record)} />
                   {canDeleteRow(record) && (
                     <Popconfirm title={t('common.confirm_delete')} onConfirm={() => handleDelete(record.id)}>
@@ -1241,63 +1617,122 @@ const Users: React.FC = () => {
                           {/* 左侧：已选模型及折扣设置 */}
                           <Col xs={24} md={10}>
                             <div style={{ padding: 16, background: _isLight ? '#f9fafb' : 'rgba(255,255,255,0.04)', borderRadius: 8, minHeight: 300 }}>
-                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
-                                <Text strong>已选模型折扣 ({discountMids.length})</Text>
+                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12, gap: 8, flexWrap: 'wrap' }}>
+                                <Space size={6} wrap>
+                                  <Text strong>已选模型折扣 ({discountGroups.length} 个模型 / {discountMids.length} 个变体)</Text>
+                                  {presetRowCount > 0 && (
+                                    <Text type="secondary" style={{ fontSize: 12 }}>其中 {presetRowCount} 行按该客户等级绑定渠道自动预置</Text>
+                                  )}
+                                  {reachableFailed && !reachableLoading && (
+                                    <Text type="danger" style={{ fontSize: 12 }}>预置获取失败，仍可手动选择</Text>
+                                  )}
+                                </Space>
+                                <Space size={6}>
+                                  {reachableLoading && <Spin size="small" />}
+                                  <Button size="small" onClick={handleReapplyPreset}>重新预置</Button>
+                                </Space>
                               </div>
-                              {discountMids.length === 0 ? (
-                                <Text type="secondary" style={{ fontSize: 13 }}>从右侧选择模型后设置折扣</Text>
+                              {discountGroups.length === 0 ? (
+                                <Text type="secondary" style={{ fontSize: 13 }}>从右侧选择模型后设置折扣；同一模型 ID 的多个变体会作为一组同步配置</Text>
                               ) : (
                                 <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 500, overflowY: 'auto' }}>
-                                  {discountMids.map(mid => {
-                                    const model = availableModels.find((m: any) => m.mid === mid);
-                                    const discount = discountMap[mid];
-                                    const siteDiscount = model?.site_discount_enabled ? model.site_discount : null;
-                                    return (
-                                      <div key={mid} style={{ padding: '8px 12px', background: _isLight ? '#fff' : 'rgba(255,255,255,0.06)', borderRadius: 6, border: _isLight ? '1px solid #e5e4e7' : '1px solid rgba(255,255,255,0.1)' }}>
-                                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
-                                          <div style={{ flex: 1, minWidth: 0 }}>
-                                            <div style={{ fontWeight: 500, fontSize: 13, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                                              {model ? model.name : mid}
-                                              {model?.remark && <span style={{ color: 'var(--text-secondary)', fontWeight: 'normal', marginLeft: 4, fontSize: 11 }}>({model.remark})</span>}
-                                            </div>
-                                            <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>{model ? model.model_id : ''} · MID: {mid}</div>
+                                  {discountGroups.map(group => (
+                                    <div key={group.key} style={{ padding: '8px 12px', background: _isLight ? '#fff' : 'rgba(255,255,255,0.06)', borderRadius: 6, border: _isLight ? '1px solid #e5e4e7' : '1px solid rgba(255,255,255,0.1)' }}>
+                                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+                                        <div style={{ flex: 1, minWidth: 0 }}>
+                                          <div style={{ fontWeight: 500, fontSize: 13, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                            {group.model_id}
                                           </div>
-                                          <Button
-                                            type="text"
-                                            size="small"
-                                            icon={<CloseOutlined style={{ fontSize: 10 }} />}
-                                            style={{ width: 20, height: 20, minWidth: 20, color: 'var(--text-secondary)' }}
-                                            onClick={() => {
-                                              setDiscountMids(prev => prev.filter(id => id !== mid));
-                                              setDiscountMap(prev => { const n = { ...prev }; delete n[mid]; return n; });
-                                            }}
-                                          />
+                                          <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>{group.mids.length} 个变体</div>
                                         </div>
-                                        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                                          <InputNumber
-                                            size="small"
-                                            min={siteDiscount !== null ? siteDiscount : 0}
-                                            max={2}
-                                            step={0.01}
-                                            precision={3}
-                                            value={discount}
-                                            onChange={(val) => setDiscountMap(prev => ({ ...prev, [mid]: val ?? 1 }))}
-                                            style={{ width: 100 }}
-                                            placeholder="折扣倍率"
-                                            addonAfter="x"
-                                          />
-                                          <Text type="secondary" style={{ fontSize: 11 }}>
-                                            {discount !== undefined ? `${(discount * 100).toFixed(1)}%` : '未设置'}
-                                          </Text>
-                                          {siteDiscount !== null && (
-                                            <Tag color="orange" style={{ margin: 0, fontSize: 10, lineHeight: '16px', padding: '0 4px' }}>
-                                              限价 {siteDiscount}x
-                                            </Tag>
-                                          )}
-                                        </div>
+                                        <Button
+                                          type="text"
+                                          size="small"
+                                          icon={<CloseOutlined style={{ fontSize: 10 }} />}
+                                          title="移除该模型下全部变体"
+                                          style={{ width: 20, height: 20, minWidth: 20, color: 'var(--text-secondary)' }}
+                                          onClick={() => handleRemoveDiscountGroup(group.key)}
+                                        />
                                       </div>
-                                    );
-                                  })}
+                                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 6 }}>
+                                        <InputNumber
+                                          size="small"
+                                          min={group.siteDiscountMin ?? 0}
+                                          max={2}
+                                          step={0.01}
+                                          precision={3}
+                                          value={group.value}
+                                          onChange={(val) => handleDiscountGroupChange(group.key, val)}
+                                          style={{ width: 100 }}
+                                          placeholder="折扣倍率"
+                                          addonAfter="x"
+                                        />
+                                        <Text type="secondary" style={{ fontSize: 11 }}>
+                                          {group.value !== undefined ? `${(group.value * 100).toFixed(1)}%` : group.conflict ? '不一致' : '未设置'}
+                                        </Text>
+                                        {group.siteDiscountMin !== null && (
+                                          <Tag color="orange" style={{ margin: 0, fontSize: 10, lineHeight: '16px', padding: '0 4px' }}>
+                                            限价 {group.siteDiscountMin}x
+                                          </Tag>
+                                        )}
+                                        {group.savedMids.length === 0 && <Tag color="green" style={{ margin: 0, fontSize: 10, lineHeight: '16px', padding: '0 4px' }}>首次配置</Tag>}
+                                        {group.conflict && <Tag color="red" style={{ margin: 0, fontSize: 10, lineHeight: '16px', padding: '0 4px' }}>历史值不一致</Tag>}
+                                        {!group.conflict && group.changedSavedMids.length > 0 && <Tag color="warning" style={{ margin: 0, fontSize: 10, lineHeight: '16px', padding: '0 4px' }}>改已有值需预约</Tag>}
+                                        {!group.conflict && group.changedSavedMids.length === 0 && group.savedMids.length > 0 && group.missingSavedMids.length > 0 && (
+                                          <Tag color="cyan" style={{ margin: 0, fontSize: 10, lineHeight: '16px', padding: '0 4px' }}>补齐 {group.missingSavedMids.length} 个变体</Tag>
+                                        )}
+                                      </div>
+                                      <div>
+                                        {group.models.map((model: any) => {
+                                          const mid = model.mid;
+                                          const current = discountMap[mid];
+                                          const saved = savedDiscountMap[mid];
+                                          const reachChans: any[] = reachableByMid[mid]?.channels || [];
+                                          return (
+                                            <div key={mid} style={{ padding: '6px 0', borderTop: `1px dashed ${_isLight ? '#e5e4e7' : 'rgba(255,255,255,0.1)'}` }}>
+                                              <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
+                                                <div style={{ flex: 1, minWidth: 0 }}>
+                                                  <div style={{ fontSize: 12, fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                                    {model.name || mid}
+                                                    {model?.remark && <span style={{ color: 'var(--text-secondary)', fontWeight: 'normal', marginLeft: 4, fontSize: 11 }}>({model.remark})</span>}
+                                                  </div>
+                                                  <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>MID: {mid}{model?.is_active === 0 ? ' · 已停用' : ''}</div>
+                                                  {reachChans.length > 0 && (
+                                                    <div style={{ marginTop: 3, display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+                                                      {reachChans.slice(0, 2).map((c: any) => (
+                                                        <Tag
+                                                          key={c.id}
+                                                          color={c.is_ha_group ? 'purple' : c.match === 'level' ? 'blue' : 'default'}
+                                                          title={`${c.name}${c.is_ha_group ? `（组内：${(c.sub_channels || []).map((s: any) => s.name).join('、')}）` : ''} · ${c.match === 'level' ? '按该客户等级授权' : '不限等级的全开放渠道'}`}
+                                                          style={{ margin: 0, fontSize: 10, lineHeight: '16px', padding: '0 4px', maxWidth: 170, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                                                        >
+                                                          {c.is_ha_group
+                                                            ? `${c.name}: ${(c.sub_channels || []).map((s: any) => s.name).join('/') || '—'}`
+                                                            : c.name}
+                                                        </Tag>
+                                                      ))}
+                                                      {reachChans.length > 2 && (
+                                                        <Text type="secondary" style={{ fontSize: 10 }}>+{reachChans.length - 2}</Text>
+                                                      )}
+                                                    </div>
+                                                  )}
+                                                </div>
+                                                <div style={{ textAlign: 'right', flexShrink: 0 }}>
+                                                  <div style={{ fontSize: 12 }}>
+                                                    {current !== undefined ? `${current}x` : saved !== undefined ? `已存 ${saved}x` : '未设置'}
+                                                  </div>
+                                                  {saved === undefined && <Tag color="cyan" style={{ margin: 0, fontSize: 10, lineHeight: '16px', padding: '0 4px' }}>将新增</Tag>}
+                                                  {saved !== undefined && current !== undefined && Math.abs(current - saved) > 1e-9 && (
+                                                    <Tag color="warning" style={{ margin: 0, fontSize: 10, lineHeight: '16px', padding: '0 4px' }}>待预约</Tag>
+                                                  )}
+                                                </div>
+                                              </div>
+                                            </div>
+                                          );
+                                        })}
+                                      </div>
+                                    </div>
+                                  ))}
                                 </div>
                               )}
                             </div>
@@ -1307,17 +1742,117 @@ const Users: React.FC = () => {
                             <div style={{ padding: 16, background: _isLight ? '#fff' : 'rgba(255,255,255,0.02)', border: _isLight ? '1px solid #e5e4e7' : '1px solid rgba(255,255,255,0.08)', borderRadius: 8 }}>
                               <ModelSelector
                                 selectedMids={discountMids}
-                                onSelectionChange={(mids) => {
-                                  setDiscountMids(mids);
-                                }}
+                                onSelectionChange={handleDiscountMidsChange}
                                 onModelsLoaded={(models) => setAvailableModels(models)}
                                 allowDuplicateModelId={true}
+                                selectionMode="model-group"
                                 isLightTheme={_isLight}
                                 title="选择模型"
                               />
                             </div>
                           </Col>
                         </Row>
+                        {/* ── 预约修改与折扣记录：已有键的值只能从这里改 ── */}
+                        <div style={{ marginTop: 16, padding: 16, background: _isLight ? '#f9fafb' : 'rgba(255,255,255,0.04)', borderRadius: 8 }}>
+                          <Text strong>预约修改与折扣记录</Text>
+                          <Typography.Text type="secondary" style={{ display: 'block', margin: '4px 0 12px', fontSize: 12 }}>
+                            已有折扣的模型不能当场改值（直接点「保存」会被服务端拦下），只能提交预约：在所选日期的站点时区 0 点生效，下拉按逻辑模型分组，只列该用户已配置折扣的模型；提交后会同步写入该模型下全部变体，台账仍按变体逐行显示。首次配置的模型仍直接在上方填写、当场生效。今天就要改或改错了，把该模型从「已选」里删掉再重新设置。
+                          </Typography.Text>
+                          <Space wrap size={8} style={{ marginBottom: 12 }}>
+                            <Select
+                              showSearch
+                              size="small"
+                              style={{ width: 320 }}
+                              placeholder="选择要预约修改的逻辑模型"
+                              value={schedModel}
+                              onChange={(v) => setSchedModel(v)}
+                              options={discountModelOptions}
+                              optionFilterProp="label"
+                              notFoundContent="该用户还没有已配置折扣的模型，直接在上方「已选模型折扣」填写保存即可"
+                            />
+                            <InputNumber
+                              size="small"
+                              min={0}
+                              max={2}
+                              step={0.01}
+                              precision={3}
+                              value={schedDiscount}
+                              onChange={(v) => setSchedDiscount(v ?? 0.7)}
+                              style={{ width: 120 }}
+                              addonAfter="x"
+                            />
+                            <DatePicker
+                              size="small"
+                              value={schedDate}
+                              onChange={(d) => setSchedDate(d)}
+                              disabledDate={(cur) => !!cur && !cur.isAfter(dayjs(), 'day')}
+                            />
+                            <Button size="small" type="primary" loading={schedSaving} onClick={handleAddSchedule}>
+                              提交预约
+                            </Button>
+                          </Space>
+                          <Table
+                            size="small"
+                            rowKey="id"
+                            loading={schedLoading}
+                            dataSource={discountSchedules}
+                            pagination={discountSchedules.length > 8 ? { pageSize: 8, size: 'small' } : false}
+                            locale={{ emptyText: '还没有折扣预约或变更记录' }}
+                            columns={[
+                              {
+                                title: '模型',
+                                dataIndex: 'model_mid',
+                                render: (_: any, r: any) => (
+                                  <div>
+                                    <div style={{ fontSize: 13 }}>{r.model_name || r.model_mid}</div>
+                                    <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>MID {r.model_mid}</div>
+                                  </div>
+                                ),
+                              },
+                              { title: '折扣', dataIndex: 'discount', width: 80, render: (v: number) => `${v}x` },
+                              { title: '生效日', dataIndex: 'effective_date', width: 110 },
+                              {
+                                title: '状态',
+                                dataIndex: 'status',
+                                width: 90,
+                                render: (v: string) => {
+                                  const meta = v === 'pending'
+                                    ? { color: 'blue', text: '待生效' }
+                                    : v === 'applied'
+                                      ? { color: 'green', text: '已生效' }
+                                      : { color: 'default', text: '已取消' };
+                                  return <Tag color={meta.color} style={{ margin: 0 }}>{meta.text}</Tag>;
+                                },
+                              },
+                              {
+                                title: '提交人 / 时间',
+                                dataIndex: 'created_by',
+                                width: 180,
+                                render: (_: any, r: any) => (
+                                  <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                                    <div>{r.created_by || '—'}</div>
+                                    <div>{r.created_at}</div>
+                                    {r.applied_at ? <div>生效于 {r.applied_at}</div> : null}
+                                  </div>
+                                ),
+                              },
+                              {
+                                title: '操作',
+                                width: 90,
+                                render: (_: any, r: any) => (r.status === 'pending' ? (
+                                  <Popconfirm
+                                    title="取消这条待生效预约？"
+                                    okText="取消预约"
+                                    cancelText="返回"
+                                    onConfirm={() => handleCancelSchedule(r.id)}
+                                  >
+                                    <Button type="link" size="small" danger>取消</Button>
+                                  </Popconfirm>
+                                ) : null),
+                              },
+                            ]}
+                          />
+                        </div>
                       </div>
                     )
                   }] : []),
@@ -1568,6 +2103,14 @@ const Users: React.FC = () => {
           />
         )}
       </Modal>
+
+      {/* ── 可访问模型抽屉 ── */}
+      <UserModelsDrawer
+        open={!!modelsDrawerUser}
+        userId={modelsDrawerUser?.id ?? null}
+        userName={modelsDrawerUser?.username}
+        onClose={() => setModelsDrawerUser(null)}
+      />
     </Card>
   );
 };

@@ -59,6 +59,16 @@ interface ModelSelectorType {
   logo?: string;
 }
 
+interface ModelSelectorGroup {
+  key: string;
+  model_id: string;
+  type_id?: number;
+  models: ModelSelectorModel[];
+}
+
+const getModelGroupKey = (m: Pick<ModelSelectorModel, 'model_id' | 'type_id'>) =>
+  `${m.model_id}::${m.type_id ?? 0}`;
+
 interface ModelSelectorProps {
   selectedMids: string[];
   onSelectionChange: (mids: string[]) => void;
@@ -66,6 +76,8 @@ interface ModelSelectorProps {
   onModelsLoaded?: (models: ModelSelectorModel[]) => void;
   /** false: 同一 model_id 只能选一个 mid（渠道模式）; true: 可选多个（用户折扣模式） */
   allowDuplicateModelId?: boolean;
+  /** model-group: 按 model_id+type_id 分组展示，选中/取消整组变体 */
+  selectionMode?: 'mid' | 'model-group';
   isLightTheme?: boolean;
   /** 自定义标题（默认"选择模型"） */
   title?: string;
@@ -76,6 +88,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
   onSelectionChange,
   onModelsLoaded,
   allowDuplicateModelId = false,
+  selectionMode = 'mid',
   isLightTheme = false,
   title = '选择模型',
 }) => {
@@ -173,8 +186,44 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
     });
   }, [searchFiltered, selectedProvider, selectedApiProvider, selectedType]);
 
+  const filteredMidSet = useMemo(() => new Set(filteredModels.map(m => m.mid)), [filteredModels]);
+
+  const modelGroups = useMemo<ModelSelectorGroup[]>(() => {
+    const map = new Map<string, ModelSelectorGroup>();
+    availableModels.forEach(m => {
+      const key = getModelGroupKey(m);
+      const group = map.get(key);
+      if (group) {
+        group.models.push(m);
+      } else {
+        map.set(key, { key, model_id: m.model_id, type_id: m.type_id, models: [m] });
+      }
+    });
+    return Array.from(map.values());
+  }, [availableModels]);
+
+  const filteredModelGroups = useMemo<ModelSelectorGroup[]>(() => {
+    if (selectionMode !== 'model-group') return [];
+    return modelGroups.filter(group => group.models.some(m => filteredMidSet.has(m.mid)));
+  }, [selectionMode, modelGroups, filteredMidSet]);
+
+  const toggleModelGroup = (group: ModelSelectorGroup) => {
+    const mids = group.models.map(m => m.mid);
+    const allSelected = mids.every(mid => selectedMids.includes(mid));
+    const next = allSelected
+      ? selectedMids.filter(mid => !mids.includes(mid))
+      : Array.from(new Set([...selectedMids, ...mids]));
+    onSelectionChange(next);
+  };
+
   // 全选当前筛选结果
   const handleSelectAll = () => {
+    if (selectionMode === 'model-group') {
+      const mids = filteredModelGroups.flatMap(group => group.models.map(m => m.mid));
+      onSelectionChange(Array.from(new Set([...selectedMids, ...mids])));
+      return;
+    }
+
     const newSelection = [...selectedMids];
     const currentSelectedModelIds = new Set(selectedModelIds);
 
@@ -247,7 +296,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
   if (loading) {
     return (
       <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', minHeight: 200 }}>
-        <Spin tip="加载模型数据..."><div style={{ padding: 40 }} /></Spin>
+        <Spin description="加载模型数据..."><div style={{ padding: 40 }} /></Spin>
       </div>
     );
   }
@@ -282,7 +331,53 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
       {/* 模型卡片列表 */}
       <div style={{ maxHeight: 600, overflowY: 'auto', paddingRight: 8, marginTop: 12 }}>
         <Row gutter={[12, 12]}>
-          {filteredModels.map((m) => {
+          {selectionMode === 'model-group' ? (
+            filteredModelGroups.map((group) => {
+              const mids = group.models.map(m => m.mid);
+              const selectedCount = mids.filter(mid => selectedMids.includes(mid)).length;
+              const allSelected = selectedCount === mids.length;
+              const partialSelected = selectedCount > 0 && !allSelected;
+              const names = Array.from(new Set(group.models.map(m => m.name)));
+              const displayName = names.length === 1 ? names[0] : group.model_id;
+              const type = group.type_id ? allTypes.find(t => t.id === group.type_id) : undefined;
+              const providerNames = Array.from(new Set(
+                group.models
+                  .map(m => m.provider_id)
+                  .filter((pid): pid is number => Boolean(pid))
+                  .map(pid => allProviders.find(p => p.id === pid)?.name || String(pid)),
+              ));
+              return (
+                <Col xs={24} sm={12} lg={12} key={group.key}>
+                  <div
+                    onClick={() => toggleModelGroup(group)}
+                    style={{
+                      padding: '8px 12px', borderRadius: 6,
+                      border: allSelected || partialSelected ? '1px solid var(--text)' : (isLightTheme ? '1px solid #e5e4e7' : '1px solid rgba(255,255,255,0.08)'),
+                      background: allSelected ? (isLightTheme ? 'rgba(0,0,0,0.04)' : 'rgba(255,255,255,0.08)') : 'transparent',
+                      cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 8, transition: 'all 0.2s',
+                    }}
+                  >
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <div style={{ fontWeight: 500, fontSize: 14, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                        {displayName}
+                        {names.length > 1 && <span style={{ fontSize: 12, color: 'var(--text-secondary)', fontWeight: 'normal', marginLeft: 6 }}>({names.length} 个名称)</span>}
+                      </div>
+                      <div style={{ fontSize: 12, color: 'var(--text)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{group.model_id}</div>
+                      <div style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 2, display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 4 }}>
+                        <Tag style={{ margin: 0, padding: '0 4px', fontSize: 10, lineHeight: '14px', border: 'none', background: isLightTheme ? 'rgba(0,0,0,0.04)' : 'rgba(255,255,255,0.08)' }}>{mids.length} 个变体</Tag>
+                        {type && <Tag style={{ margin: 0, padding: '0 4px', fontSize: 10, lineHeight: '14px', border: 'none', background: isLightTheme ? 'rgba(22,119,255,0.08)' : 'rgba(22,119,255,0.15)', color: '#1677ff' }}>{type.name}</Tag>}
+                        {providerNames.slice(0, 3).map(name => (
+                          <Tag key={name} style={{ margin: 0, padding: '0 4px', fontSize: 10, lineHeight: '14px', border: 'none', background: isLightTheme ? 'rgba(0,0,0,0.04)' : 'rgba(255,255,255,0.08)' }}>{name}</Tag>
+                        ))}
+                        {partialSelected && <Tag color="warning" style={{ margin: 0, padding: '0 4px', fontSize: 10, lineHeight: '14px' }}>部分变体</Tag>}
+                      </div>
+                      <div style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 4, wordBreak: 'break-all' }}>MID: {mids.join(' / ')}</div>
+                    </div>
+                  </div>
+                </Col>
+              );
+            })
+          ) : filteredModels.map((m) => {
             const isModelIdSelected = selectedModelIds.includes(m.model_id);
             const isCurrentMidSelected = selectedMids.includes(m.mid);
             const isDisabled = !allowDuplicateModelId && isModelIdSelected && !isCurrentMidSelected;

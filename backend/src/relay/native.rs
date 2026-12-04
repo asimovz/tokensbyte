@@ -116,7 +116,12 @@ pub async fn gemini_proxy(
 
         // 模型映射：仅图片类走分辨率档；聊天等跳过 body 解析
         let (resolved_model, mapping_source) = if resolved_cat.contains("图片") {
-            super::router::resolve_model_body(&channel, model, db_model.as_ref(), body_json.as_ref())
+            super::router::resolve_model_body(
+                &channel,
+                model,
+                db_model.as_ref(),
+                body_json.as_ref(),
+            )
         } else {
             super::router::resolve_model(&channel, model, db_model.as_ref(), None)
         };
@@ -411,10 +416,8 @@ const ARK_ASSET_ACTIONS: &[&str] = &[
 ];
 
 // 透传分支专属：非素材类、原样转发到上游的动作（不做归属校验/记录，商业签名分支不识别）
-const ARK_PASSTHROUGH_EXTRA_ACTIONS: &[&str] = &[
-    "CreateVisualValidateSession",
-    "GetVisualValidateResult",
-];
+const ARK_PASSTHROUGH_EXTRA_ACTIONS: &[&str] =
+    &["CreateVisualValidateSession", "GetVisualValidateResult"];
 
 // 以下隔离辅助函数为纯 DB/JSON 逻辑，同时服务于商业分支与上游素材透传分支，解除门控（逻辑零改动）
 /// 加载当前用户在本插件命名空间下拥有的 Ark 资源 ID 集合
@@ -468,23 +471,59 @@ fn narrow_list_filter_group_ids(body: &mut serde_json::Value, owned_groups: &Has
     fobj.insert("GroupIds".to_string(), serde_json::Value::Array(narrowed));
 }
 
-/// 过滤 Ark List 响应：仅保留 Id 属于 owned 的条目，并校正 TotalCount
-fn filter_ark_list_result(res: &mut serde_json::Value, owned: &HashSet<String>, owned_total: i64) {
+fn validate_ark_list_filter(action: &str, body: &serde_json::Value) -> AppResult<()> {
+    if matches!(action, "ListAssets" | "ListAssetGroups")
+        && body.get("Filter").and_then(|v| v.as_object()).is_none()
+    {
+        return Err(AppError::BadRequest(
+            "Filter is required for ListAssets and ListAssetGroups".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn ark_upstream_error(error: anyhow::Error) -> AppError {
+    if let Some(error) = error.downcast_ref::<crate::services::volcengine::VolcHttpError>() {
+        return AppError::UpstreamHttpError(error.status, error.body.clone(), None);
+    }
+    if let Some(error) =
+        error.downcast_ref::<crate::services::upstream_asset_client::UpstreamAssetHttpError>()
+    {
+        return AppError::UpstreamHttpError(error.status, error.body.clone(), None);
+    }
+    AppError::UpstreamError(error.to_string())
+}
+
+fn filter_ark_list_result(res: &mut serde_json::Value, owned: &HashSet<String>) {
     let Some(result) = res.get_mut("Result") else {
         return;
     };
     for key in ["Items", "Assets", "AssetGroups"] {
-        if let Some(arr) = result.get_mut(key).and_then(|v| v.as_array_mut()) {
-            arr.retain(|item| {
-                item.get("Id")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|id| owned.contains(id))
-            });
-            if let Some(obj) = result.as_object_mut() {
-                obj.insert("TotalCount".to_string(), serde_json::json!(owned_total));
-            }
-            return;
+        let Some((before, after)) = result
+            .get_mut(key)
+            .and_then(|v| v.as_array_mut())
+            .map(|arr| {
+                let before = arr.len() as i64;
+                arr.retain(|item| {
+                    item.get("Id")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|id| owned.contains(id))
+                });
+                (before, arr.len() as i64)
+            })
+        else {
+            continue;
+        };
+        let removed = before - after;
+        let total = result
+            .get("TotalCount")
+            .and_then(|v| v.as_i64())
+            .map(|total| (total - removed).max(0))
+            .unwrap_or(after);
+        if let Some(obj) = result.as_object_mut() {
+            obj.insert("TotalCount".to_string(), serde_json::json!(total));
         }
+        return;
     }
 }
 
@@ -517,12 +556,8 @@ async fn ensure_ark_owned_or_claim(
     plugin_ns: &str,
 ) -> AppResult<()> {
     match kind {
-        "asset" => {
-            record_ark_asset(&state.db, user_id, "unknown", "", id, plugin_ns).await
-        }
-        _ => {
-            record_ark_asset_group(&state.db, user_id, id, "历史数据", None, plugin_ns).await
-        }
+        "asset" => record_ark_asset(&state.db, user_id, "unknown", "", id, plugin_ns).await,
+        _ => record_ark_asset_group(&state.db, user_id, id, "历史数据", None, plugin_ns).await,
     }
 }
 
@@ -553,9 +588,9 @@ async fn record_ark_asset(
     .await
     .map_err(|e| AppError::Internal(format!("写入素材归属失败: {e}")))?;
 
-    let owner: Option<String> = sqlx::query_scalar(&db.format_query(
-        "SELECT user_id FROM plugin_assets WHERE asset_id = ? AND plugin_ns = ?",
-    ))
+    let owner: Option<String> = sqlx::query_scalar(
+        &db.format_query("SELECT user_id FROM plugin_assets WHERE asset_id = ? AND plugin_ns = ?"),
+    )
     .bind(asset_id)
     .bind(plugin_ns)
     .fetch_optional(&db.pool)
@@ -585,7 +620,7 @@ async fn record_ark_asset_group(
     }
     sqlx::query(&db.format_query(
         "INSERT INTO plugin_asset_groups (user_id, group_id, name, description, plugin_ns) \
-         VALUES (?, ?, ?, ?, ?) ON CONFLICT (plugin_ns, group_id) DO NOTHING"
+         VALUES (?, ?, ?, ?, ?) ON CONFLICT (plugin_ns, group_id) DO NOTHING",
     ))
     .bind(user_id)
     .bind(group_id)
@@ -649,10 +684,7 @@ async fn level_binding_id(state: &AppState, lid: i64) -> Result<Option<i64>, App
 ///   `ORDER BY id LIMIT 1` 使同渠道多绑定只命中最小 id、无绑定渠道会被自动
 ///   INSERT 出一条绑定（可能给纯文本 LLM 网关凭空造出素材上游）。
 ///   本次重新引入 channels 是把它当**推导键**（凭证同源）而非兜底排序，语义不同。
-async fn resolve_asset_binding(
-    state: &AppState,
-    user_id: &str,
-) -> Result<Option<i64>, AppError> {
+async fn resolve_asset_binding(state: &AppState, user_id: &str) -> Result<Option<i64>, AppError> {
     #[derive(sqlx::FromRow)]
     struct UserGroupRow {
         user_group: String,
@@ -811,6 +843,7 @@ pub async fn ark_asset_proxy(
                 action
             )));
         }
+        validate_ark_list_filter(&action, &body)?;
 
         // 3. 用户及插件等级权限检查
         let user: crate::models::User = sqlx::query_as(&state.db.format_query("SELECT u.*, ul.name as level_name, ul.id as level_id FROM users u LEFT JOIN user_levels ul ON u.user_group = ul.group_key WHERE u.id = ?"))
@@ -927,7 +960,6 @@ pub async fn ark_asset_proxy(
 
         // 5. 用户归属校验 + List 预过滤准备（admin 跳过隔离）
         let mut list_owned_ids: Option<HashSet<String>> = None;
-        let mut list_owned_total: i64 = 0;
         if user.role != "admin" {
             match action.as_str() {
                 "GetAsset" | "UpdateAsset" | "DeleteAsset" => {
@@ -977,7 +1009,6 @@ pub async fn ark_asset_proxy(
                     )
                     .await;
                     narrow_list_filter_group_ids(&mut body, &owned_groups);
-                    list_owned_total = owned_assets.len() as i64;
                     list_owned_ids = Some(owned_assets);
                 }
                 "ListAssetGroups" => {
@@ -996,7 +1027,6 @@ pub async fn ark_asset_proxy(
                             &volc_config.region,
                         ));
                     }
-                    list_owned_total = owned_groups.len() as i64;
                     list_owned_ids = Some(owned_groups);
                 }
                 _ => {}
@@ -1017,7 +1047,7 @@ pub async fn ark_asset_proxy(
             Ok(mut res) => {
                 // List：按本地归属过滤，防止共享 ProjectName 下泄露他人素材
                 if let Some(ref owned) = list_owned_ids {
-                    filter_ark_list_result(&mut res, owned, list_owned_total);
+                    filter_ark_list_result(&mut res, owned);
                 }
 
                 let res_bytes = serde_json::to_vec(&res).unwrap_or_default();
@@ -1025,17 +1055,34 @@ pub async fn ark_asset_proxy(
                 // Create 必须同步落本地归属，否则上游成功后列表仍可能为空。
                 match action.as_str() {
                     "CreateAsset" => {
-                        let aid = res.pointer("/Result/Id").and_then(|v| v.as_str())
-                            .ok_or_else(|| AppError::Internal("上游创建素材成功但未返回素材 ID".into()))?;
+                        let aid = res
+                            .pointer("/Result/Id")
+                            .and_then(|v| v.as_str())
+                            .ok_or_else(|| {
+                                AppError::Internal("上游创建素材成功但未返回素材 ID".into())
+                            })?;
                         let at = body_asset_type.unwrap_or_else(|| "image".to_string());
                         let url = body_url.unwrap_or_default();
-                        record_ark_asset(&state.db, &token.user_id, &at, &url, aid, plugin_ns).await?;
+                        record_ark_asset(&state.db, &token.user_id, &at, &url, aid, plugin_ns)
+                            .await?;
                     }
                     "CreateAssetGroup" => {
-                        let gid = res.pointer("/Result/Id").and_then(|v| v.as_str())
-                            .ok_or_else(|| AppError::Internal("上游创建素材组成功但未返回素材组 ID".into()))?;
+                        let gid = res
+                            .pointer("/Result/Id")
+                            .and_then(|v| v.as_str())
+                            .ok_or_else(|| {
+                                AppError::Internal("上游创建素材组成功但未返回素材组 ID".into())
+                            })?;
                         let name = body_name.unwrap_or_else(|| "未命名".to_string());
-                        record_ark_asset_group(&state.db, &token.user_id, gid, &name, body_desc.as_deref(), plugin_ns).await?;
+                        record_ark_asset_group(
+                            &state.db,
+                            &token.user_id,
+                            gid,
+                            &name,
+                            body_desc.as_deref(),
+                            plugin_ns,
+                        )
+                        .await?;
                     }
                     "DeleteAsset" => {
                         if let Some(ref id) = body_id {
@@ -1082,7 +1129,7 @@ pub async fn ark_asset_proxy(
                     plugin_ns,
                     e
                 );
-                Err(AppError::UpstreamError(e.to_string()))
+                Err(ark_upstream_error(e))
             }
         }
     }
@@ -1126,6 +1173,7 @@ async fn ark_asset_upstream_passthrough(
         .cloned()
         .unwrap_or_else(|| "2024-01-01".to_string());
     let plugin_ns = uac::binding_ns(binding_id);
+    validate_ark_list_filter(&action, &body)?;
 
     // 2. 白名单检查（素材动作 + 透传专属动作；专属动作仅透传转发，商业签名分支不识别）
     if !ARK_ASSET_ACTIONS.contains(&action.as_str())
@@ -1226,7 +1274,6 @@ async fn ark_asset_upstream_passthrough(
 
     // 5. 用户归属校验 + List 预过滤准备（admin 跳过隔离）
     let mut list_owned_ids: Option<HashSet<String>> = None;
-    let mut list_owned_total: i64 = 0;
     if user.role != "admin" {
         match action.as_str() {
             "GetAsset" | "UpdateAsset" | "DeleteAsset" => {
@@ -1239,16 +1286,14 @@ async fn ark_asset_upstream_passthrough(
                 let id = body_id
                     .as_deref()
                     .ok_or_else(|| AppError::BadRequest("缺少必需参数 Id".into()))?;
-                ensure_ark_owned_or_claim(state, "group", id, &token.user_id, &plugin_ns)
-                    .await?;
+                ensure_ark_owned_or_claim(state, "group", id, &token.user_id, &plugin_ns).await?;
             }
             "CreateAsset" => {
                 // 只能写入自己拥有的素材组
                 let gid = body_group_id
                     .as_deref()
                     .ok_or_else(|| AppError::BadRequest("缺少必需参数 GroupId".into()))?;
-                ensure_ark_owned_or_claim(state, "group", gid, &token.user_id, &plugin_ns)
-                    .await?;
+                ensure_ark_owned_or_claim(state, "group", gid, &token.user_id, &plugin_ns).await?;
             }
             "ListAssets" => {
                 let owned_assets = load_owned_ark_ids(
@@ -1271,7 +1316,6 @@ async fn ark_asset_upstream_passthrough(
                 )
                 .await;
                 narrow_list_filter_group_ids(&mut body, &owned_groups);
-                list_owned_total = owned_assets.len() as i64;
                 list_owned_ids = Some(owned_assets);
             }
             "ListAssetGroups" => {
@@ -1286,7 +1330,6 @@ async fn ark_asset_upstream_passthrough(
                 if owned_groups.is_empty() {
                     return Ok(empty_ark_list_response(&action, &version, "cn-north-1"));
                 }
-                list_owned_total = owned_groups.len() as i64;
                 list_owned_ids = Some(owned_groups);
             }
             _ => {}
@@ -1339,7 +1382,7 @@ async fn ark_asset_upstream_passthrough(
                     binding_id,
                     e
                 );
-                return Err(AppError::UpstreamError(e.to_string()));
+                return Err(ark_upstream_error(e));
             }
         }
     } else {
@@ -1362,14 +1405,14 @@ async fn ark_asset_upstream_passthrough(
                     binding_id,
                     e
                 );
-                return Err(AppError::UpstreamError(e.to_string()));
+                return Err(ark_upstream_error(e));
             }
         }
     };
 
     // List：按本地归属过滤，防止泄露他人素材（与火山签名分支同策略）
     if let Some(ref owned) = list_owned_ids {
-        filter_ark_list_result(&mut res, owned, list_owned_total);
+        filter_ark_list_result(&mut res, owned);
     }
 
     let res_bytes = serde_json::to_vec(&res).unwrap_or_default();
@@ -1377,17 +1420,29 @@ async fn ark_asset_upstream_passthrough(
     // Create 必须同步落本地归属，否则上游成功后列表仍可能为空。
     match action.as_str() {
         "CreateAsset" => {
-            let aid = res.pointer("/Result/Id").and_then(|v| v.as_str())
+            let aid = res
+                .pointer("/Result/Id")
+                .and_then(|v| v.as_str())
                 .ok_or_else(|| AppError::Internal("上游创建素材成功但未返回素材 ID".into()))?;
             let at = body_asset_type.unwrap_or_else(|| "image".to_string());
             let url = body_url.unwrap_or_default();
             record_ark_asset(&state.db, &token.user_id, &at, &url, aid, &plugin_ns).await?;
         }
         "CreateAssetGroup" => {
-            let gid = res.pointer("/Result/Id").and_then(|v| v.as_str())
+            let gid = res
+                .pointer("/Result/Id")
+                .and_then(|v| v.as_str())
                 .ok_or_else(|| AppError::Internal("上游创建素材组成功但未返回素材组 ID".into()))?;
             let name = body_name.unwrap_or_else(|| "未命名".to_string());
-            record_ark_asset_group(&state.db, &token.user_id, gid, &name, body_desc.as_deref(), &plugin_ns).await?;
+            record_ark_asset_group(
+                &state.db,
+                &token.user_id,
+                gid,
+                &name,
+                body_desc.as_deref(),
+                &plugin_ns,
+            )
+            .await?;
         }
         "DeleteAsset" => {
             if let Some(ref id) = body_id {
@@ -1766,12 +1821,26 @@ mod ark_asset_namespace_tests {
         .unwrap();
         let db = Database { pool };
 
-        record_ark_asset(&db, "user-a", "image", "https://example.test/a.png", "same-id", "uar:9")
-            .await
-            .unwrap();
-        record_ark_asset(&db, "user-b", "image", "https://example.test/b.png", "same-id", "uar:13")
-            .await
-            .unwrap();
+        record_ark_asset(
+            &db,
+            "user-a",
+            "image",
+            "https://example.test/a.png",
+            "same-id",
+            "uar:9",
+        )
+        .await
+        .unwrap();
+        record_ark_asset(
+            &db,
+            "user-b",
+            "image",
+            "https://example.test/b.png",
+            "same-id",
+            "uar:13",
+        )
+        .await
+        .unwrap();
         record_ark_asset(&db, "user-a", "image", "", "same-id", "uar:9")
             .await
             .unwrap();
@@ -1798,8 +1867,15 @@ mod ark_asset_namespace_tests {
         for n in 0..8 {
             let db = db.clone();
             tasks.push(tokio::spawn(async move {
-                record_ark_asset_group(&db, &format!("user-{n}"), "race-group", "race", None, "uar:9")
-                    .await
+                record_ark_asset_group(
+                    &db,
+                    &format!("user-{n}"),
+                    "race-group",
+                    "race",
+                    None,
+                    "uar:9",
+                )
+                .await
             }));
         }
         let mut successes = 0;
@@ -1821,8 +1897,15 @@ mod ark_asset_namespace_tests {
         for n in 0..8 {
             let db = db.clone();
             tasks.push(tokio::spawn(async move {
-                record_ark_asset(&db, &format!("user-{n}"), "image", "", "race-asset", "uar:9")
-                    .await
+                record_ark_asset(
+                    &db,
+                    &format!("user-{n}"),
+                    "image",
+                    "",
+                    "race-asset",
+                    "uar:9",
+                )
+                .await
             }));
         }
         let mut successes = 0;
@@ -1844,13 +1927,92 @@ mod ark_asset_namespace_tests {
             .execute(&db.pool)
             .await
             .unwrap();
-        assert!(record_ark_asset(&db, "user-a", "image", "", "db-error", "uar:9")
-            .await
-            .is_err());
+        assert!(
+            record_ark_asset(&db, "user-a", "image", "", "db-error", "uar:9")
+                .await
+                .is_err()
+        );
 
         sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
             .execute(&admin)
             .await
             .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod ark_asset_contract_tests {
+    use super::{ark_upstream_error, filter_ark_list_result, validate_ark_list_filter};
+    use crate::error::AppError;
+    use serde_json::json;
+    use std::collections::HashSet;
+
+    #[test]
+    fn list_filter_is_required_before_group_ids_are_injected() {
+        for action in ["ListAssets", "ListAssetGroups"] {
+            assert!(matches!(
+                validate_ark_list_filter(action, &json!({"PageNumber": 1, "PageSize": 10})),
+                Err(AppError::BadRequest(_))
+            ));
+            assert!(matches!(
+                validate_ark_list_filter(action, &json!({"Filter": null})),
+                Err(AppError::BadRequest(_))
+            ));
+            assert!(validate_ark_list_filter(action, &json!({"Filter": {}})).is_ok());
+        }
+        assert!(validate_ark_list_filter("GetAsset", &json!({})).is_ok());
+    }
+
+    #[test]
+    fn list_total_count_excludes_other_users_resources() {
+        let owned = HashSet::from(["asset-a".to_string(), "asset-b".to_string()]);
+        let mut response = json!({
+            "Result": {
+                "Items": [{"Id": "asset-a"}, {"Id": "foreign"}],
+                "TotalCount": 7
+            }
+        });
+        filter_ark_list_result(&mut response, &owned);
+        assert_eq!(response["Result"]["Items"], json!([{"Id": "asset-a"}]));
+        assert_eq!(response["Result"]["TotalCount"], json!(6));
+    }
+
+    #[test]
+    fn list_total_count_stays_zero_when_upstream_filter_matches_nothing() {
+        let owned = HashSet::from(["asset-a".to_string()]);
+        let mut response = json!({"Result": {"Items": [], "TotalCount": 0}});
+        filter_ark_list_result(&mut response, &owned);
+        assert_eq!(response["Result"]["Items"], json!([]));
+        assert_eq!(response["Result"]["TotalCount"], json!(0));
+    }
+
+    #[test]
+    fn upstream_http_errors_keep_status_and_original_body() {
+        let body = r#"{"ResponseMetadata":{"Error":{"Code":"NotFound.asset_id"}}}"#;
+        let error = anyhow::Error::new(crate::services::volcengine::VolcHttpError {
+            status: 404,
+            body: body.to_string(),
+        });
+        match ark_upstream_error(error) {
+            AppError::UpstreamHttpError(status, actual, None) => {
+                assert_eq!(status, 404);
+                assert_eq!(actual, body);
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+
+        let error = anyhow::Error::new(
+            crate::services::upstream_asset_client::UpstreamAssetHttpError {
+                status: 429,
+                body: body.to_string(),
+            },
+        );
+        match ark_upstream_error(error) {
+            AppError::UpstreamHttpError(status, actual, None) => {
+                assert_eq!(status, 429);
+                assert_eq!(actual, body);
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
     }
 }

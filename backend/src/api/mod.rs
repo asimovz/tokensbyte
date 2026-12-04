@@ -41,6 +41,8 @@ pub mod user;
 pub mod user_kyc;
 pub mod user_levels;
 pub mod users;
+pub mod user_discount_schedules;
+pub mod user_models;
 
 pub fn build_router(state: Arc<AppState>) -> Router {
     // 1. Management APIs (Admin/User UI)
@@ -57,9 +59,20 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/users/{id}/recharge", post(users::recharge_user))
         .route("/users/{id}/impersonate", post(users::impersonate_user))
         .route("/users/{id}/level-logs", get(users::get_user_level_logs))
+        .route("/users/{id}/models", get(user_models::list_user_models))
         .route(
             "/users/{id}/kyc",
             get(user_kyc::admin_get_user_kyc).put(user_kyc::admin_upsert_user_kyc),
+        )
+        // 客户模型折扣预约生效：列表即变更台账（pending/applied/cancelled）
+        .route(
+            "/users/{id}/discount-schedules",
+            get(user_discount_schedules::list_user_discount_schedules)
+                .post(user_discount_schedules::create_discount_schedule),
+        )
+        .route(
+            "/discount-schedules/{id}",
+            delete(user_discount_schedules::cancel_discount_schedule),
         )
         .route("/channels", post(channels::create_channel))
         .route(
@@ -109,10 +122,6 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/upstream-asset-bindings/{id}",
             put(upstream_asset_bindings::update_binding)
                 .delete(upstream_asset_bindings::delete_binding),
-        )
-        .route(
-            "/upstream-asset-bindings/{id}/test",
-            post(upstream_asset_bindings::test_binding),
         )
         .route(
             "/upstreams",
@@ -237,6 +246,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             .route(
                 "/finance/daily-stats",
                 get(plugins::finance::get_daily_stats),
+            )
+            .route(
+                "/finance/usage-export",
+                get(plugins::finance::usage_export::export_usage_detail),
             );
     }
 
@@ -289,6 +302,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/tokens",
             get(tokens::list_tokens).post(tokens::create_token),
+        )
+        .route(
+            "/tokens/available-models",
+            get(tokens::list_available_models),
         )
         .route(
             "/tokens/{id}",
@@ -552,6 +569,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/messages", post(crate::relay::chat::chat_completions))
         .route("/responses", post(crate::relay::chat::responses_create))
+        .route("/embeddings", post(crate::relay::generic::generic_relay))
         .route(
             "/images/generations",
             post(crate::relay::image::image_generations),
@@ -628,11 +646,6 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/user/balance", get(crate::relay::balance::user_balance))
         // 语音合成
         .route("/audio/speech", post(crate::relay::audio::audio_speech))
-        // 向量与排序的基础路径，与 proxy::category_endpoint 的基准值逐字一致
-        .route(
-            "/embeddings",
-            post(crate::relay::generic::generic_relay),
-        )
         .route("/rerank", post(crate::relay::generic::generic_relay))
         // 模型列表
         .route("/models", get(crate::relay::model_list::list_models))

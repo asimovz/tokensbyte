@@ -6,7 +6,8 @@
  */
 
 import React, { useEffect, useState, useCallback } from 'react';
-import { Card, DatePicker, Row, Col, Typography, Spin, Segmented } from 'antd';
+import { Card, DatePicker, Row, Col, Typography, Spin, Segmented, Space, Button, message, Tooltip as AntTooltip, Modal } from 'antd';
+import { Download } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import request from '../../utils/request';
 import dayjs from 'dayjs';
@@ -86,6 +87,12 @@ const FinanceDataAnalysis: React.FC = () => {
   const [modelRangeMode, setModelRangeMode] = useState<'range' | 'month' | 'all'>('range');
   const [independentModelData, setIndependentModelData] = useState<FinanceModelStat[] | null>(null);
   const [modelLoading, setModelLoading] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const [exportOpen, setExportOpen] = useState(false);
+  const [exportRange, setExportRange] = useState<[dayjs.Dayjs, dayjs.Dayjs]>([
+    dayjs().subtract(1, 'day').startOf('day'),
+    dayjs().startOf('hour'),
+  ]);
 
   const fetchData = async (start: string, end: string) => {
     setLoading(true);
@@ -141,6 +148,50 @@ const FinanceDataAnalysis: React.FC = () => {
     fetchModelStats(modelRangeMode);
   }, [modelRangeMode, fetchModelStats]);
 
+  const handleExport = async () => {
+    const range = exportRange;
+    if (!range?.[0] || !range?.[1]) {
+      message.warning('请选择导出时间范围');
+      return;
+    }
+    const startTime = range[0].startOf('hour').format('YYYY-MM-DDTHH:00:00');
+    const endTime = range[1].startOf('hour').format('YYYY-MM-DDTHH:00:00');
+    setExporting(true);
+    try {
+      const resp = await request.get('/finance/usage-export', {
+        params: { start_time: startTime, end_time: endTime },
+        responseType: 'blob',
+        skipErrorHandler: true,
+      } as any) as any;
+      if (resp instanceof Blob && resp.type?.includes('json')) {
+        const json = JSON.parse(await resp.text());
+        message.error(json.error || '导出失败');
+        return;
+      }
+      const blob = resp instanceof Blob ? resp : new Blob([resp], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${range[0].format('YYYY-MM-DD')}-${range[1].format('YYYY-MM-DD')} 各用户模型用量明细.xlsx`;
+      a.click();
+      URL.revokeObjectURL(url);
+      setExportOpen(false);
+      message.success('导出成功');
+    } catch (e: any) {
+      if (e?.response?.data) {
+        try {
+          const data = e.response.data;
+          const text = data instanceof Blob ? await data.text() : JSON.stringify(data);
+          message.error(JSON.parse(text).error || '导出失败');
+        } catch { message.error('导出失败'); }
+      } else {
+        message.error('导出失败');
+      }
+    } finally {
+      setExporting(false);
+    }
+  };
+
   // 当前模型排行榜显示的数据和时间描述
   const displayModelData = independentModelData !== null ? independentModelData : modelData;
   const modelTimeLabel = modelRangeMode === 'all'
@@ -155,16 +206,51 @@ const FinanceDataAnalysis: React.FC = () => {
         <Title level={4} style={{ margin: 0, color: textColor }}>
           {t('menu.finance_analysis', '财务数据分析')}
         </Title>
+        <Space size={12}>
+          <RangePicker
+            value={dates}
+            onChange={(val) => {
+              if (val && val[0] && val[1]) {
+                setDates([val[0], val[1]]);
+              }
+            }}
+            allowClear={false}
+          />
+          <AntTooltip title="导出用户 × 模型 × 供应商用量明细">
+            <Button icon={<Download size={14} />} onClick={() => setExportOpen(true)}>
+              导出用量明细
+            </Button>
+          </AntTooltip>
+        </Space>
+      </div>
+
+      <Modal
+        title="导出用量明细"
+        open={exportOpen}
+        onOk={handleExport}
+        onCancel={() => { if (!exporting) setExportOpen(false); }}
+        confirmLoading={exporting}
+        okText="导出"
+        cancelText="取消"
+        width={520}
+        destroyOnHidden
+      >
+        <div style={{ marginBottom: 12, color: textColor }}>选择导出时间范围</div>
         <RangePicker
-          value={dates}
+          value={exportRange}
           onChange={(val) => {
-            if (val && val[0] && val[1]) {
-              setDates([val[0], val[1]]);
-            }
+            if (val && val[0] && val[1]) setExportRange([val[0], val[1]]);
           }}
           allowClear={false}
+          showTime={{ format: 'HH' }}
+          format="YYYY-MM-DD HH:00"
+          placeholder={['开始日期和时间', '结束日期和时间']}
+          style={{ width: '100%' }}
         />
-      </div>
+        <div style={{ marginTop: 12, color: isDark ? 'rgba(255,255,255,0.45)' : 'rgba(0,0,0,0.45)' }}>
+          时间精确到小时，结束小时包含在内；此时间范围与上方图表筛选无关。
+        </div>
+      </Modal>
 
       <Spin spinning={loading}>
         <Row gutter={[24, 24]}>

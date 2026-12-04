@@ -146,6 +146,9 @@ const Channels: React.FC = () => {
   const adminPath = settings?.site?.admin_path || 'admin1688';
   const quotaTz = settings?.site?.default_timezone || 'Asia/Shanghai';
   const [channels, setChannels] = useState<Channel[]>([]);
+  const [policyEditingChannel, setPolicyEditingChannel] = useState<Channel | null>(null);
+  const [policySubmitting, setPolicySubmitting] = useState(false);
+  const [policyForm] = Form.useForm();
   const [viewMode, setViewMode] = useState<'list' | 'card'>(() => {
     return (localStorage.getItem('channels_view_mode') as 'list' | 'card') || 'card';
   });
@@ -199,6 +202,50 @@ const Channels: React.FC = () => {
   const [channelModelMids, setChannelModelMids] = useState<string[]>([]);
   const [selectedSubChannelAids, setSelectedSubChannelAids] = useState<any[]>([]);
   const [haMaxRetries, setHaMaxRetries] = useState<number>(3);
+  /** 组内绑定级 P/W：{ "<channel_configs.id>": { priority?, weight? } }；空对象 = 未物化，整组跟随上游全局值 */
+  const [subChannelPolicyState, setSubChannelPolicyState] = useState<Record<string, { priority?: number; weight?: number }>>({});
+
+  // ===== 需求一：组内上游优先级 / 权重 =====
+  // 生效值口径与后端 relay::ha::parse_sub_channel_policy 一致：组内策略 ?? 上游全局值
+  const subPolicyMaterialized = Object.keys(subChannelPolicyState).length > 0;
+  const effSubPriority = (p: any) => subChannelPolicyState[String(p.id)]?.priority ?? p.priority ?? 0;
+  const effSubWeight = (p: any) => subChannelPolicyState[String(p.id)]?.weight ?? p.weight ?? 1;
+  const isSubPolicyFieldSet = (id: any, field: 'priority' | 'weight') =>
+    subChannelPolicyState[String(id)]?.[field] !== undefined;
+  const subPolicyValue = (id: any, field: 'priority' | 'weight') =>
+    (isSubPolicyFieldSet(id, field) ? subChannelPolicyState[String(id)]?.[field] : undefined) as number | undefined;
+  /** 实际改动组内 P/W 才物化：先把该组全部已绑上游的当前生效值写满，再覆盖被改的那一行 */
+  const setSubPolicyField = (configId: any, field: 'priority' | 'weight', value: number | null) => {
+    setSubChannelPolicyState(prev => {
+      let base = prev;
+      if (Object.keys(prev).length === 0) {
+        base = {};
+        selectedSubChannelAids.forEach((aid: any) => {
+          const preset = presets.find(p => p.id === aid);
+          if (!preset) return;
+          base[String(aid)] = { priority: preset.priority ?? 0, weight: preset.weight ?? 1 };
+        });
+      }
+      const cur = { ...(base[String(configId)] || {}) };
+      if (value === null || value === undefined) delete cur[field];
+      else cur[field] = Math.round(value);
+      return { ...base, [String(configId)]: cur };
+    });
+  };
+  /** 绑定变化：已物化时新绑的按其全局值入册、解绑的立即剔除；未物化保持空 */
+  const syncSubPolicyOnBind = (nextIds: any[]) => {
+    setSubChannelPolicyState(prev => {
+      if (Object.keys(prev).length === 0) return prev;
+      const keep: Record<string, { priority?: number; weight?: number }> = {};
+      nextIds.forEach((aid: any) => {
+        const key = String(aid);
+        if (prev[key]) { keep[key] = prev[key]; return; }
+        const preset = presets.find(p => p.id === aid);
+        if (preset) keep[key] = { priority: preset.priority ?? 0, weight: preset.weight ?? 1 };
+      });
+      return keep;
+    });
+  };
   // 熔断状态 Map: { channelId: { channel_meltdown, sub_channels } }
   const [meltdownMap, setMeltdownMap] = useState<Record<number, any>>({});
   const [meltdownLoading, setMeltdownLoading] = useState<Record<number, boolean>>({});
@@ -282,7 +329,8 @@ const Channels: React.FC = () => {
     setLoading(true);
     try {
       const resp = await (request.get('/channels') as unknown as Promise<{ data: Channel[] }>);
-      setChannels(resp.data || []);
+      const list = resp.data || [];
+      setChannels(list);
     } catch (e) {
       console.error(e);
     } finally {
@@ -627,6 +675,18 @@ const Channels: React.FC = () => {
     setConfigObj(parsedConfig);
     const subAids = parsedConfig.sub_channels || [];
     setSelectedSubChannelAids(subAids);
+    // 组内 P/W：config 无 sub_channel_policy 键 = 未物化，整组跟随上游全局值
+    const rawSubPolicy = parsedConfig?.sub_channel_policy;
+    const initSubPolicy: Record<string, { priority?: number; weight?: number }> = {};
+    if (rawSubPolicy && typeof rawSubPolicy === 'object' && !Array.isArray(rawSubPolicy)) {
+      Object.entries(rawSubPolicy).forEach(([k, v]: [string, any]) => {
+        const entry: { priority?: number; weight?: number } = {};
+        if (Number.isFinite(v?.priority)) entry.priority = Math.round(v.priority);
+        if (Number.isFinite(v?.weight)) entry.weight = Math.round(v.weight);
+        if (Object.keys(entry).length > 0) initSubPolicy[k] = entry;
+      });
+    }
+    setSubChannelPolicyState(initSubPolicy);
 
     // 恢复高可用子渠道独立映射（必须在 parsedConfig 解析之后）
     const haMapping = parsedConfig?.ha_model_mapping || {};
@@ -827,6 +887,21 @@ const Channels: React.FC = () => {
       }
     }
 
+    // 构建组内 P/W 策略（未物化则整组不写键；已物化则只保留仍绑定的条目）
+    let finalSubChannelPolicy: Record<string, { priority?: number; weight?: number }> | undefined;
+    if (isHaGroup && subPolicyMaterialized) {
+      const boundIds = selectedSubChannelAids.map((id: any) => Number(id));
+      const cleaned: Record<string, { priority?: number; weight?: number }> = {};
+      for (const [subId, item] of Object.entries(subChannelPolicyState)) {
+        if (!boundIds.includes(Number(subId))) continue;
+        const entry: { priority?: number; weight?: number } = {};
+        if (typeof item?.priority === 'number') entry.priority = item.priority;
+        if (typeof item?.weight === 'number') entry.weight = item.weight;
+        if (Object.keys(entry).length > 0) cleaned[subId] = entry;
+      }
+      if (Object.keys(cleaned).length > 0) finalSubChannelPolicy = cleaned;
+    }
+
     // 构建分辨率映射（默认 + 仍绑定的子渠；只保留非空档位）
     let finalResModelMapping: ResModelMapping | undefined;
     if (showMapping) {
@@ -844,6 +919,7 @@ const Channels: React.FC = () => {
       ? {
           ...configObj,
           sub_channels: selectedSubChannelAids,
+          ...(finalSubChannelPolicy ? { sub_channel_policy: finalSubChannelPolicy } : { sub_channel_policy: undefined }),
           ...(finalHaModelMapping ? { ha_model_mapping: finalHaModelMapping } : { ha_model_mapping: undefined }),
           ...(finalResModelMapping ? { res_model_mapping: finalResModelMapping } : { res_model_mapping: undefined }),
         }
@@ -931,6 +1007,60 @@ const Channels: React.FC = () => {
       console.error(e);
       message.error('排序更新失败');
     }
+  };
+
+  const renderChannelPolicyEditButton = (record: Channel) => (
+    <Button
+      type="text"
+      size="small"
+      icon={<EditOutlined />}
+      aria-label={`编辑${record.name}优先级和权重`}
+      title="编辑优先级和权重"
+      data-channel-policy-edit={record.id}
+      style={{ width: 24, height: 24, minWidth: 24, padding: 0 }}
+      onClick={(e) => {
+        e.stopPropagation();
+        policyForm.setFieldsValue({
+          priority: record.priority ?? 0,
+          weight: record.weight ?? 1,
+        });
+        setPolicyEditingChannel(record);
+      }}
+    />
+  );
+
+  const handleSubmitChannelPolicy = async () => {
+    if (!policyEditingChannel || policySubmitting) return;
+    let values: { priority: number; weight: number };
+    try {
+      values = await policyForm.validateFields();
+    } catch {
+      return;
+    }
+    const priority = Math.round(Number(values.priority));
+    const weight = Math.round(Number(values.weight));
+    const channel = policyEditingChannel;
+    Modal.confirm({
+      title: '确认修改优先级和权重？',
+      content: `${channel.name}：优先级 ${channel.priority ?? 0} → ${priority}，权重 ${channel.weight ?? 1} → ${weight}`,
+      okText: '确认修改',
+      cancelText: '取消',
+      onOk: async () => {
+        setPolicySubmitting(true);
+        try {
+          await request.put(`/channels/${channel.id}`, { priority, weight });
+          setChannels(prev => prev.map(c => c.id === channel.id ? { ...c, priority, weight } : c));
+          message.success('优先级和权重已更新');
+          setPolicyEditingChannel(null);
+        } catch (e) {
+          console.error(e);
+          message.error('优先级和权重更新失败');
+          throw e;
+        } finally {
+          setPolicySubmitting(false);
+        }
+      },
+    });
   };
 
   /** 解析渠道 config（兼容 string / object） */
@@ -1344,7 +1474,7 @@ const Channels: React.FC = () => {
                   size={ringSize}
                   strokeWidth={ringStroke}
                   strokeColor={stroke}
-                  trailColor={isLight ? '#e4e4e7' : 'rgba(255,255,255,0.12)'}
+                  railColor={isLight ? '#e4e4e7' : 'rgba(255,255,255,0.12)'}
                   format={() => (
                     <span
                       style={{
@@ -1791,9 +1921,6 @@ const Channels: React.FC = () => {
                         <Text type="secondary">-</Text>
                       )}
                     </CardRow>
-                    <CardRow label="页面排序">
-                      <Text type="secondary">{record.sort_order || 0}</Text>
-                    </CardRow>
                     <CardRow label="渠道分类">
                       {resolveCategoryName(record.category_id) ? (
                         <Tag style={{ margin: 0 }}>{resolveCategoryName(record.category_id)}</Tag>
@@ -1801,8 +1928,11 @@ const Channels: React.FC = () => {
                         <Text type="secondary">-</Text>
                       )}
                     </CardRow>
-                    <CardRow label="优先级">
-                      <Text type="secondary">{record.priority || 0}</Text>
+                    <CardRow label="优先级 / 权重">
+                      <Space size={6}>
+                        <Text>{record.priority ?? 0} / {record.weight ?? 1}</Text>
+                        {renderChannelPolicyEditButton(record)}
+                      </Space>
                     </CardRow>
 
                     <CardRow label="最后修改">
@@ -2091,21 +2221,24 @@ const Channels: React.FC = () => {
                         )}
                       </div>
 
-                      {/* 元信息一行 */}
+                      {/* 元信息一行：优先级 / 权重与编辑入口 */}
                       <div
+                        onClick={(e) => e.stopPropagation()}
                         style={{
                           display: 'flex',
                           alignItems: 'center',
-                          gap: 6,
+                          flexWrap: 'wrap',
+                          gap: 4,
                           fontSize: 11,
                           color: isLight ? 'rgba(0,0,0,0.4)' : 'rgba(255,255,255,0.4)',
                           lineHeight: 1.2,
-                          minHeight: 16,
+                          minHeight: 24,
                         }}
                       >
-                        <span>优先级 {record.priority || 0}</span>
+                        <span>优先级 {record.priority ?? 0}</span>
                         <span style={{ opacity: 0.45 }}>·</span>
-                        <span>排序 {record.sort_order || 0}</span>
+                        <span>权重 {record.weight ?? 1}</span>
+                        {renderChannelPolicyEditButton(record)}
                         {categoryName && (
                           <>
                             <span style={{ opacity: 0.45 }}>·</span>
@@ -2468,8 +2601,8 @@ const Channels: React.FC = () => {
                                           </div>
                                           <Space size={4} style={{ flexShrink: 0, alignItems: 'center' }}>
                                             <Tag color="orange" style={{ margin: 0, fontSize: 10, lineHeight: '14px', height: 16, padding: '0 4px', borderRadius: 2 }}>倍率: {p.rate ?? 1.0}x</Tag>
-                                            <Tag color="blue" style={{ margin: 0, fontSize: 10, lineHeight: '14px', height: 16, padding: '0 4px', borderRadius: 2 }}>优先级: {(p as any).priority ?? 0}</Tag>
-                                            <Tag color="cyan" style={{ margin: 0, fontSize: 10, lineHeight: '14px', height: 16, padding: '0 4px', borderRadius: 2 }}>权重: {(p as any).weight ?? 1}</Tag>
+                                            <Tag color="blue" style={{ margin: 0, fontSize: 10, lineHeight: '14px', height: 16, padding: '0 4px', borderRadius: 2 }}>优先级: {effSubPriority(p)}（{isSubPolicyFieldSet(p.id, 'priority') ? '组内' : '全局'}）</Tag>
+                                            <Tag color="cyan" style={{ margin: 0, fontSize: 10, lineHeight: '14px', height: 16, padding: '0 4px', borderRadius: 2 }}>权重: {effSubWeight(p)}（{isSubPolicyFieldSet(p.id, 'weight') ? '组内' : '全局'}）</Tag>
                                             <Tooltip title="移除该上游">
                                               <Button
                                                 type="text"
@@ -2725,8 +2858,8 @@ const Channels: React.FC = () => {
                                   </span>
                                 </div>
                                 {levels.length > 0 ? (
-                                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                                    {levels.slice(0, 8).map((idStr: string) => {
+                                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 300, overflowY: 'auto', paddingRight: 4 }}>
+                                    {levels.map((idStr: string) => {
                                       const lv = availableUserLevels.find((l: any) => l.id.toString() === idStr || l.group_key === idStr);
                                       return (
                                       <div key={idStr} style={{ padding: '6px 8px', background: isLight ? 'rgba(0,0,0,0.04)' : 'rgba(255,255,255,0.05)', borderRadius: 4, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
@@ -2749,7 +2882,6 @@ const Channels: React.FC = () => {
                                       </div>
                                       );
                                     })}
-                                    {levels.length > 8 && <div style={{ fontSize: 11, color: 'var(--text-secondary)', textAlign: 'center', marginTop: 2 }}>...还有 {levels.length - 8} 个</div>}
                                   </div>
                                 ) : (
                                   <Text type="secondary" style={{ fontSize: 12 }}>{isExcludeMode ? '未排除任何等级 (全部允许)' : '当前全部用户等级允许'}</Text>
@@ -2964,7 +3096,7 @@ const Channels: React.FC = () => {
                             type="info"
                             showIcon
                             style={{ fontSize: 12, padding: '6px 12px' }}
-                            message="使用站点「系统设置 → 存储设置」中配置的 TOS 信息。请确保已正确配置。"
+                            title="使用站点「系统设置 → 存储设置」中配置的 TOS 信息。请确保已正确配置。"
                           />
                         </div>
                       )}
@@ -3150,8 +3282,8 @@ const Channels: React.FC = () => {
 
                                 <div style={{ marginBottom: 8 }}>
                                   <Alert
-                                    message="高可用上游多选绑定"
-                                    description={`您可以选择最多 ${haMaxRetries} 个上游配置绑定到该虚拟组（禁用渠道也可选，绑定后运行时不可用）。系统优先使用「优先级priority」最高的一组渠道；若最高优先级渠道有多个，则按它们各自的「权重weight」比例随机分流。选满 ${haMaxRetries} 个后，其余配置将被置灰。`}
+                                    title="高可用上游多选绑定"
+                                    description={`您可以选择最多 ${haMaxRetries} 个上游配置绑定到该虚拟组（禁用渠道也可选，绑定后运行时不可用）。优先级 / 权重按「组内」生效：可在上方「生效顺序与组内 P/W」中设置，未设置的跟随该上游的全局值。系统优先使用组内「优先级」最高的一档；同档有多个时按各自「权重」比例随机分流。选满 ${haMaxRetries} 个后，其余配置将被置灰。`}
                                     type="info"
                                     showIcon
                                     style={{ borderRadius: 6, padding: '6px 10px' }}
@@ -3179,6 +3311,7 @@ const Channels: React.FC = () => {
                                       const next = eligibleIds.slice(0, haMaxRetries);
                                       setSelectedSubChannelAids(next);
                                       setConfigObj(prev => ({ ...prev, sub_channels: next }));
+                                      syncSubPolicyOnBind(next);
                                       if (eligibleIds.length > haMaxRetries) {
                                         message.info(`已按上限选中 ${haMaxRetries} 个上游配置`);
                                       }
@@ -3192,6 +3325,7 @@ const Channels: React.FC = () => {
                                     onClick={() => {
                                       setSelectedSubChannelAids([]);
                                       setConfigObj(prev => ({ ...prev, sub_channels: [] }));
+                                      syncSubPolicyOnBind([]);
                                     }}
                                   >
                                     取消选择
@@ -3203,13 +3337,143 @@ const Channels: React.FC = () => {
                                   )}
                                 </div>
 
+                                {/* 生效顺序与组内 P/W：编辑位置固定在候选列表上方 */}
+                                {selectedSubChannelAids.length > 0 && (() => {
+                                  const boundPresets = selectedSubChannelAids
+                                    .map((aid: any) => presets.find(p => p.id === aid))
+                                    .filter(Boolean) as any[];
+                                  if (boundPresets.length === 0) return null;
+                                  const meltedSeconds: Record<string, number> = {};
+                                  const haMeltdown = editingChannel ? meltdownMap[editingChannel.id] : null;
+                                  ((haMeltdown as any)?.sub_channels || []).forEach((s: any) => {
+                                    if (s?.is_melted) meltedSeconds[String(s.config_id)] = s.remaining_seconds ?? 0;
+                                  });
+                                  const tiersMap = new Map<number, any[]>();
+                                  boundPresets.forEach(p => {
+                                    const pr = Number(effSubPriority(p));
+                                    tiersMap.set(pr, [...(tiersMap.get(pr) || []), p]);
+                                  });
+                                  const tiers = [...tiersMap.entries()].sort((a, b) => b[0] - a[0]);
+                                  const topSum = tiers[0][1].reduce((s, p) => s + Math.max(0, Number(effSubWeight(p))), 0);
+                                  const topZero = tiers[0][1].some(p => Number(effSubWeight(p)) === 0);
+                                  return (
+                                    <div data-ha-pw-editor style={{ marginBottom: 10, padding: '8px 10px', borderRadius: 8, background: isLight ? 'rgba(0,0,0,0.015)' : 'rgba(255,255,255,0.02)', border: isLight ? '1px solid #e5e4e7' : '1px solid rgba(255,255,255,0.08)' }}>
+                                      <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 6 }}>
+                                        生效顺序与组内 P/W
+                                        <span style={{ fontWeight: 400, fontSize: 11, color: 'var(--text-secondary)', marginLeft: 8 }}>
+                                          修改后即时预览；首次修改组内 P/W 时整组物化
+                                        </span>
+                                      </div>
+                                      <div style={{ overflowX: 'auto' }}>
+                                        {tiers.flatMap(([pr, list], tierIdx) => {
+                                          const sum = list.reduce((s, p) => s + Math.max(0, Number(effSubWeight(p))), 0);
+                                          return (list as any[]).map((p: any) => {
+                                            const w = Math.max(0, Number(effSubWeight(p)));
+                                            const pct = sum > 0 ? Math.round((w / sum) * 100) : 0;
+                                            const meltedSec = meltedSeconds[String(p.id)];
+                                            const isDisabled = (p.status ?? 1) !== 1;
+                                            const tone = meltedSec !== undefined ? 'error' : (isDisabled ? 'warning' : (tierIdx === 0 ? 'primary' : 'muted'));
+                                            const toneMap = {
+                                              primary: { background: isLight ? 'rgba(22,119,255,0.10)' : 'rgba(22,119,255,0.22)', color: isLight ? '#1677ff' : '#69b1ff', border: isLight ? '1px solid rgba(22,119,255,0.35)' : '1px solid rgba(105,177,255,0.40)' },
+                                              muted: { background: isLight ? 'rgba(0,0,0,0.04)' : 'rgba(255,255,255,0.08)', color: 'var(--text)', border: isLight ? '1px solid #e5e4e7' : '1px solid rgba(255,255,255,0.12)' },
+                                              error: { background: isLight ? 'rgba(255,77,79,0.08)' : 'rgba(255,77,79,0.18)', color: isLight ? '#cf1322' : '#ff7875', border: isLight ? '1px solid rgba(255,77,79,0.30)' : '1px solid rgba(255,120,117,0.40)' },
+                                              warning: { background: isLight ? 'rgba(250,140,22,0.08)' : 'rgba(250,140,22,0.18)', color: isLight ? '#d46b08' : '#ffa940', border: isLight ? '1px solid rgba(250,140,22,0.30)' : '1px solid rgba(255,169,64,0.40)' },
+                                            };
+                                            const cardTone = (toneMap as any)[tone];
+                                            const prioritySource = isSubPolicyFieldSet(p.id, 'priority') ? '组内' : `全局（当前 ${p.priority ?? 0}）`;
+                                            const weightSource = isSubPolicyFieldSet(p.id, 'weight') ? '组内' : `全局（当前 ${p.weight ?? 1}）`;
+                                            return (
+                                              <div
+                                                key={p.id}
+                                                data-ha-pw-row
+                                                data-ha-pw-card={p.id}
+                                                style={{ display: 'grid', gridTemplateColumns: '92px minmax(160px, 1.2fr) minmax(210px, 1.4fr) 72px 256px', alignItems: 'center', gap: 10, minWidth: 830, marginBottom: 6, padding: '8px 10px', borderRadius: 6, background: cardTone.background, border: cardTone.border }}
+                                              >
+                                                <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                                                  <div style={{ fontWeight: 600, color: 'var(--text)' }}>{tierIdx === 0 ? '主用' : `备用 ${tierIdx}`}</div>
+                                                  <div>优先级 {pr}</div>
+                                                </div>
+                                                <div style={{ minWidth: 0 }}>
+                                                  <div title={p.name} style={{ fontSize: 12, fontWeight: 600, color: 'var(--text)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{p.name}</div>
+                                                  <div style={{ fontSize: 10, color: 'var(--text-secondary)', marginTop: 2 }}>YID: {p.yid || '-'} · 倍率: {p.rate ?? 1.0}x</div>
+                                                </div>
+                                                <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '2px 8px', fontSize: 10, color: 'var(--text-secondary)' }}>
+                                                  {meltedSec !== undefined ? (
+                                                    <span style={{ color: cardTone.color }}>熔断中</span>
+                                                  ) : isDisabled ? (
+                                                    <span style={{ color: cardTone.color }}>已禁用</span>
+                                                  ) : (
+                                                    <span>正常</span>
+                                                  )}
+                                                  <span>P 来源：{prioritySource}</span>
+                                                  <span>W 来源：{weightSource}</span>
+                                                  {w === 0 && <span style={{ color: '#fa8c16' }}>W=0：不参与分流</span>}
+                                                </div>
+                                                <span style={{ fontSize: 11, fontWeight: 600, color: cardTone.color, textAlign: 'right' }}>
+                                                  {tierIdx === 0 ? `${pct}%` : `W ${effSubWeight(p)}`}
+                                                </span>
+                                                <div onClick={(e) => e.stopPropagation()} style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                                                  <Tooltip title="组内优先级：留空则跟随该上游全局值">
+                                                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                                                      <span style={{ fontSize: 11, color: 'var(--text-secondary)', whiteSpace: 'nowrap', flexShrink: 0 }}>组内 P</span>
+                                                      <InputNumber
+                                                        aria-label={`组内优先级 ${p.name}`}
+                                                        size="small"
+                                                        min={0}
+                                                        max={999}
+                                                        precision={0}
+                                                        controls={false}
+                                                        style={{ width: 82 }}
+                                                        placeholder={`全局 ${p.priority ?? 0}`}
+                                                        value={subPolicyValue(p.id, 'priority')}
+                                                        onChange={(v) => setSubPolicyField(p.id, 'priority', v === null ? null : Number(v))}
+                                                      />
+                                                    </span>
+                                                  </Tooltip>
+                                                  <Tooltip title="组内权重：同档按权重比例分流；留空则跟随该上游全局值">
+                                                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                                                      <span style={{ fontSize: 11, color: 'var(--text-secondary)', whiteSpace: 'nowrap', flexShrink: 0 }}>组内 W</span>
+                                                      <InputNumber
+                                                        aria-label={`组内权重 ${p.name}`}
+                                                        size="small"
+                                                        min={0}
+                                                        max={100}
+                                                        precision={0}
+                                                        controls={false}
+                                                        style={{ width: 66 }}
+                                                        placeholder={`全局 ${p.weight ?? 1}`}
+                                                        value={subPolicyValue(p.id, 'weight')}
+                                                        onChange={(v) => setSubPolicyField(p.id, 'weight', v === null ? null : Number(v))}
+                                                      />
+                                                    </span>
+                                                  </Tooltip>
+                                                </div>
+                                              </div>
+                                            );
+                                          });
+                                        })}
+                                      </div>
+                                      {topSum <= 0 && (
+                                        <div style={{ marginTop: 6, fontSize: 11, color: '#ff4d4f' }}>
+                                          主用档权重合计为 0：将全量走 {tiers[0][1][0].name}（绑定序第一）
+                                        </div>
+                                      )}
+                                      {topSum > 0 && topZero && (
+                                        <div style={{ marginTop: 6, fontSize: 11, color: '#fa8c16' }}>
+                                          有权重为 0 的上游不参与分流；0 不等于停用，停用请解绑或禁用该上游预设。
+                                        </div>
+                                      )}
+                                    </div>
+                                  );
+                                })()}
+
                                 {subCandidates.length === 0 ? (
                                   <div style={{ padding: '40px 0', textAlign: 'center', color: 'var(--text-secondary)', border: '1px dashed #e5e4e7', borderRadius: 8 }}>
                                     暂无可绑定的上游渠道配置（请检查并先在左侧选择或者全局配置中创建）
                                   </div>
                                 ) : (
                                   <div style={{ 
-                                    maxHeight: 'calc(100vh - 320px)', minHeight: '400px', 
+                                    maxHeight: 280, minHeight: 120,
                                     overflowY: 'auto', 
                                     background: isLight ? 'rgba(0,0,0,0.01)' : 'rgba(255,255,255,0.01)', 
                                     padding: '6px', 
@@ -3251,6 +3515,7 @@ const Channels: React.FC = () => {
                                                 }
                                                 setSelectedSubChannelAids(next);
                                                 setConfigObj(prev => ({ ...prev, sub_channels: next }));
+                                                syncSubPolicyOnBind(next);
                                               }}
                                               style={{ flex: 1, marginRight: 8 }}
                                             >
@@ -3263,10 +3528,16 @@ const Channels: React.FC = () => {
                                                 <Tag color="error" style={{ margin: '0 0 0 8px', fontSize: 11 }}>已禁用</Tag>
                                               )}
                                             </Checkbox>
-                                            <Space size={4}>
+                                            <Space size={4} align="center">
                                                <Tag color="orange" style={{ margin: 0, fontSize: 11, borderRadius: 4 }}>倍率: {c.rate ?? 1.0}x</Tag>
-                                               <Tag color="blue" style={{ margin: 0, fontSize: 11, borderRadius: 4 }}>优先级: {(c as any).priority ?? 0}</Tag>
-                                               <Tag color="cyan" style={{ margin: 0, fontSize: 11, borderRadius: 4 }}>权重: {(c as any).weight ?? 1}</Tag>
+                                               {isChecked ? (
+                                                 <span style={{ fontSize: 11, color: 'var(--text-secondary)' }}>P/W 已移至上方</span>
+                                               ) : (
+                                                 <>
+                                                   <Tag color="blue" style={{ margin: 0, fontSize: 11, borderRadius: 4 }}>优先级: {c.priority ?? 0}</Tag>
+                                                   <Tag color="cyan" style={{ margin: 0, fontSize: 11, borderRadius: 4 }}>权重: {c.weight ?? 1}</Tag>
+                                                 </>
+                                               )}
                                             </Space>
                                           </div>
                                         );
@@ -3716,7 +3987,7 @@ const Channels: React.FC = () => {
                                 <div style={{ maxHeight: 'calc(100vh - 340px)', minHeight: 300, overflowY: 'auto', paddingRight: 12 }}>
                                   {isHaMode && haSubChannels.length > 0 && (
                                     <Alert
-                                      message="高可用子渠道独立映射"
+                                      title="高可用子渠道独立映射"
                                       description="可为每个子渠道设置独立的模型别名；开启高级设置可按分辨率（视频 480p/…、图片 1k/…）映射不同上游模型名。优先级：子渠该分辨率 → 默认别名该分辨率 → 明文别名（未填档位即回退）。"
                                       type="info"
                                       showIcon
@@ -3985,6 +4256,31 @@ const Channels: React.FC = () => {
         </div>
         </div>
       )}
+
+      <Modal
+        title="修改优先级和权重"
+        open={!!policyEditingChannel}
+        onCancel={() => {
+          if (!policySubmitting) setPolicyEditingChannel(null);
+        }}
+        onOk={() => void handleSubmitChannelPolicy()}
+        okText="提交"
+        cancelText="取消"
+        confirmLoading={policySubmitting}
+        forceRender
+      >
+        <Form form={policyForm} name="channelPolicyModal" layout="vertical" preserve={false}>
+          <Form.Item label="渠道">
+            <Input value={policyEditingChannel?.name || ''} disabled />
+          </Form.Item>
+          <Form.Item name="priority" label="优先级" rules={[{ required: true, message: '请输入优先级' }]}>
+            <InputNumber precision={0} style={{ width: '100%' }} placeholder="请输入优先级" />
+          </Form.Item>
+          <Form.Item name="weight" label="权重" rules={[{ required: true, message: '请输入权重' }]}>
+            <InputNumber precision={0} style={{ width: '100%' }} placeholder="请输入权重" />
+          </Form.Item>
+        </Form>
+      </Modal>
 
       <ChannelCategoryManager
         visible={isCategoryManagerVisible}
