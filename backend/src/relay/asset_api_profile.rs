@@ -36,6 +36,15 @@ pub struct AssetApiProfile {
     /// 明确不支持的动作：命中即返回"暂未接入"，不再透传。
     #[serde(default)]
     pub unsupported: Vec<String>,
+    /// 仅注入请求体字段（不改响应回转），用于上游协议本身即火山、只需覆盖个别字段的绑定。
+    /// `"*"` 键对所有 Action 生效，动作同名键在其后覆盖。仅在未配置 `actions`/`unsupported`
+    /// 的纯注入模式下走直透分支；配置了描述符动作时同样先注入再进描述符适配。
+    #[serde(default)]
+    pub inject_only: HashMap<String, HashMap<String, Value>>,
+    /// 响应脱敏：递归把响应 JSON 中同名字段的字符串值替换为配置值（如 ProjectName → default），
+    /// 避免上游私有命名泄露给客户。
+    #[serde(default)]
+    pub redact_response: HashMap<String, String>,
 }
 
 /// 单个动作的请求/响应适配规格。
@@ -133,6 +142,67 @@ impl AssetApiProfile {
     /// 该动作是否被描述符显式标记为不支持。
     pub fn is_unsupported(&self, action: &str) -> bool {
         self.unsupported.iter().any(|a| a == action)
+    }
+
+    /// 是否配置了动作级适配（actions/unsupported 任一非空）。
+    /// 为 false 且仅有 inject_only/redact_response 时，转发走原火山直透分支。
+    pub fn has_dispatch(&self) -> bool {
+        !self.actions.is_empty() || !self.unsupported.is_empty()
+    }
+
+    /// inject_only：把 `"*"` 与当前动作的固定键值覆盖写入请求体（对象外的原值替换为空对象）。
+    pub fn apply_inject_only(&self, action: &str, body: &mut Value) {
+        if self.inject_only.is_empty() {
+            return;
+        }
+        let mut patches: Vec<(&String, &Value)> = Vec::new();
+        if let Some(g) = self.inject_only.get("*") {
+            patches.extend(g.iter());
+        }
+        if let Some(a) = self.inject_only.get(action) {
+            patches.extend(a.iter());
+        }
+        if patches.is_empty() {
+            return;
+        }
+        if !body.is_object() {
+            *body = json!({});
+        }
+        let obj = body.as_object_mut().unwrap();
+        for (k, v) in patches {
+            obj.insert(k.clone(), v.clone());
+        }
+    }
+
+    /// redact_response：递归替换响应中同名字段的字符串值。
+    pub fn apply_redact(&self, res: &mut Value) {
+        if self.redact_response.is_empty() {
+            return;
+        }
+        redact_walk(res, &self.redact_response);
+    }
+}
+
+fn redact_walk(v: &mut Value, map: &HashMap<String, String>) {
+    match v {
+        Value::Object(obj) => {
+            for (k, val) in obj.iter_mut() {
+                match map.get(k) {
+                    Some(rep) => {
+                        if val.is_string() {
+                            *val = Value::String(rep.clone());
+                        }
+                    }
+                    None => redact_walk(val, map),
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                redact_walk(item, map);
+            }
+        }
+        _ => {}
     }
 }
 

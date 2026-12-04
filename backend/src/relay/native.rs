@@ -1337,78 +1337,92 @@ async fn ark_asset_upstream_passthrough(
     }
 
     // 6. 转发：绑定配置了 asset_api_profile 时走描述符双向适配分支（入口把火山请求转上游格式、
-    //    出口把上游响应包回火山信封），上方归属校验与下方 List 过滤/后置记录零改动复用；否则原火山透传
-    let mut res = if let Some(profile) = uac::load_binding_profile(&state.db, binding_id).await {
-        use crate::relay::asset_api_profile as aap;
-        if profile.is_unsupported(&action) {
-            return Err(AppError::BadRequest(format!(
-                "上游绑定#{} 暂未接入该操作: {}",
-                binding_id, action
-            )));
-        }
-        let Some(spec) = profile.actions.get(&action) else {
-            return Err(AppError::BadRequest(format!(
-                "上游绑定#{} 协议描述符未配置该操作: {}",
-                binding_id, action
-            )));
-        };
-        let (method, path, up_body) = aap::build_upstream_request(spec, &body);
-        let ctx = uac::UpstreamCallCtx {
-            http: &state.http_client,
-            db: &state.db,
-            user_id: &token.user_id,
-            plugin_name: &plugin_ns,
-            endpoint_base: &endpoint_base,
-            api_key: &api_key,
-            auth: Some(&auth),
-        };
-        match uac::call_upstream_http(&ctx, method, &path, up_body.as_ref()).await {
-            Ok(v) => match aap::transform_response(spec, &action, &version, &v) {
-                Ok(envelope) => envelope,
-                Err(msg) => {
+    //    出口把上游响应包回火山信封），上方归属校验与下方 List 过滤/后置记录零改动复用；否则原火山透传。
+    //    inject_only/redact_response 为纯注入模式：不改分支（仍火山直透），仅覆盖请求体字段/脱敏响应字段。
+    let profile = uac::load_binding_profile(&state.db, binding_id).await;
+    if let Some(p) = profile.as_ref() {
+        p.apply_inject_only(&action, &mut body);
+    }
+    let mut res = match profile
+        .as_ref()
+        .filter(|p| p.has_dispatch())
+    {
+        Some(profile) => {
+            use crate::relay::asset_api_profile as aap;
+            if profile.is_unsupported(&action) {
+                return Err(AppError::BadRequest(format!(
+                    "上游绑定#{} 暂未接入该操作: {}",
+                    binding_id, action
+                )));
+            }
+            let Some(spec) = profile.actions.get(&action) else {
+                return Err(AppError::BadRequest(format!(
+                    "上游绑定#{} 协议描述符未配置该操作: {}",
+                    binding_id, action
+                )));
+            };
+            let (method, path, up_body) = aap::build_upstream_request(spec, &body);
+            let ctx = uac::UpstreamCallCtx {
+                http: &state.http_client,
+                db: &state.db,
+                user_id: &token.user_id,
+                plugin_name: &plugin_ns,
+                endpoint_base: &endpoint_base,
+                api_key: &api_key,
+                auth: Some(&auth),
+            };
+            match uac::call_upstream_http(&ctx, method, &path, up_body.as_ref()).await {
+                Ok(v) => match aap::transform_response(spec, &action, &version, &v) {
+                    Ok(envelope) => envelope,
+                    Err(msg) => {
+                        tracing::error!(
+                            "[ArkAssetPassthrough] {} 上游业务错误 绑定#{}: {}",
+                            action,
+                            binding_id,
+                            msg
+                        );
+                        return Err(AppError::UpstreamError(msg));
+                    }
+                },
+                Err(e) => {
                     tracing::error!(
-                        "[ArkAssetPassthrough] {} 上游业务错误 绑定#{}: {}",
+                        "[ArkAssetPassthrough] {} 描述符调用失败 绑定#{}: {}",
                         action,
                         binding_id,
-                        msg
+                        e
                     );
-                    return Err(AppError::UpstreamError(msg));
+                    return Err(ark_upstream_error(e));
                 }
-            },
-            Err(e) => {
-                tracing::error!(
-                    "[ArkAssetPassthrough] {} 描述符调用失败 绑定#{}: {}",
-                    action,
-                    binding_id,
-                    e
-                );
-                return Err(ark_upstream_error(e));
             }
         }
-    } else {
-        // Bearer 透传转发（Action/Version 查询参数 + JSON body，与火山官方协议一致，带完整日志）
-        let ctx = uac::UpstreamCallCtx {
-            http: &state.http_client,
-            db: &state.db,
-            user_id: &token.user_id,
-            plugin_name: &plugin_ns,
-            endpoint_base: &endpoint_base,
-            api_key: &api_key,
-            auth: Some(&auth),
-        };
-        match uac::call_action_logged(&ctx, &action, &body).await {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::error!(
-                    "[ArkAssetPassthrough] {} 失败 绑定#{}: {}",
-                    action,
-                    binding_id,
-                    e
-                );
-                return Err(ark_upstream_error(e));
+        None => {
+            // Bearer 透传转发（Action/Version 查询参数 + JSON body，与火山官方协议一致，带完整日志）
+            let ctx = uac::UpstreamCallCtx {
+                http: &state.http_client,
+                db: &state.db,
+                user_id: &token.user_id,
+                plugin_name: &plugin_ns,
+                endpoint_base: &endpoint_base,
+                api_key: &api_key,
+                auth: Some(&auth),
+            };
+            match uac::call_action_logged(&ctx, &action, &body).await {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::error!(
+                        "[ArkAssetPassthrough] {} 失败 绑定#{}: {}",
+                        action,
+                        binding_id,
+                        e
+                    );
+                    return Err(ark_upstream_error(e));
+                }
             }
         }
     };
+    if let Some(p) = profile.as_ref() {
+        p.apply_redact(&mut res);
+    }
 
     // List：按本地归属过滤，防止泄露他人素材（与火山签名分支同策略）
     if let Some(ref owned) = list_owned_ids {
