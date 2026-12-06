@@ -1512,9 +1512,11 @@ fn compute_cost_raw(
             );
             // chat 写缓存：阶梯档位的 cache_write_rate 优先，其次本次新增的分档价
             let use_cc_tier_for_write = !is_cache_write_rate_set && has_cc_rate;
-            let (w5, w1) = if cache_write_tokens > 0 && use_cc_tier_for_write {
+            // 上游只给 TTL 明细时，写量由明细求和兜底（水泽 qwen4-max 形状）
+            let write_total = cache_write_tokens.max(usage.cache_write_5m + usage.cache_write_1h);
+            let (w5, w1) = if write_total > 0 && use_cc_tier_for_write {
                 split_by_ttl(
-                    cache_write_tokens,
+                    write_total,
                     usage.cache_write_5m,
                     usage.cache_write_1h,
                     declared_ttl,
@@ -1619,7 +1621,7 @@ fn compute_cost_raw(
                 let (effective_prompt, bill_cache, bill_write) = split_prompt_subsets(
                     prompt_tokens,
                     cached_tokens,
-                    cache_write_tokens,
+                    write_total,
                     is_cached_rate_set,
                     is_cache_write_rate_set || use_cc_tier_for_write,
                     is_openai_format,
@@ -1661,8 +1663,8 @@ fn compute_cost_raw(
                 if cached_tokens > 0 && bill_cache == 0 {
                     d.push_str(&format!(" [含{:.0}读·按输入价]", cached_tokens));
                 }
-                if cache_write_tokens > 0 && bill_write == 0 {
-                    d.push_str(&format!(" [含{:.0}写·按输入价]", cache_write_tokens));
+                if write_total > 0 && bill_write == 0 {
+                    d.push_str(&format!(" [含{:.0}写·按输入价]", write_total));
                 }
                 (cost_raw, d)
             };
@@ -2356,6 +2358,70 @@ mod cache_creation_tier_tests {
             "detail = {}",
             d
         );
+    }
+
+    /// 线上真实行 id=16268968：创建量三处都嵌在 prompt_tokens_details 内、根级没有
+    #[test]
+    fn qwen_details_only_creation_billed_by_tier() {
+        let r = rule(tier_ext(), 0.0);
+        let u = parse_usage(
+            r#"{"usage":{"prompt_tokens":1052,"completion_tokens":256,"total_tokens":1308,
+                 "prompt_tokens_details":{"cached_tokens":0,"cache_creation_input_tokens":1039,
+                 "cache_creation":{"ephemeral_1h_input_tokens":1039},"cache_write_1h_tokens":1039},
+                 "completion_tokens_details":{"reasoning_tokens":132}}}"#,
+        );
+        assert_eq!(u.cache_creation, 0, "chat 形状不应改判 Claude 语义");
+        assert_eq!(u.cache_write, 1039, "写量漏抽");
+        assert_eq!(u.cache_write_1h, 1039);
+        let f = ExtractedFeatures {
+            cache_ttl_declared: Some("1h".to_string()),
+            ..Default::default()
+        };
+        let (c, d) = calc(&r, &u, &f);
+        close(
+            c,
+            ((1052.0 - 1039.0) * 10.0 + 256.0 * 30.0 + 1039.0 * 20.0) / 1e6,
+        );
+        assert!(d.contains("1039写*20(1h)"), "detail = {}", d);
+    }
+
+    /// 只有扁平 cache_write_{5m,1h}_tokens、无合并值的形状
+    #[test]
+    fn flat_ttl_named_writes_fall_back_to_detail_sum() {
+        let r = rule(tier_ext(), 0.0);
+        let u = parse_usage(
+            r#"{"usage":{"prompt_tokens":1052,"completion_tokens":256,"total_tokens":1308,
+                 "prompt_tokens_details":{"cached_tokens":0,
+                 "cache_write_5m_tokens":39,"cache_write_1h_tokens":1000}}}"#,
+        );
+        assert_eq!(u.cache_write, 1039, "写量应由 TTL 明细求和");
+        let (c, d) = calc(&r, &u, &ExtractedFeatures::default());
+        close(
+            c,
+            ((1052.0 - 1039.0) * 10.0 + 256.0 * 30.0 + 39.0 * 12.5 + 1000.0 * 20.0) / 1e6,
+        );
+        assert!(
+            d.contains("39写*12.5(5m)") && d.contains("1000写*20(1h)"),
+            "detail = {}",
+            d
+        );
+    }
+
+    /// 线上真实行 id=16268722：命中形状（创建量为 0）不得被当成写量重复扣减
+    #[test]
+    fn cache_hit_shape_not_treated_as_write() {
+        let r = rule(tier_ext(), 0.0);
+        let u = parse_usage(
+            r#"{"usage":{"prompt_tokens":1052,"completion_tokens":256,"total_tokens":1308,
+                 "prompt_tokens_details":{"cached_tokens":1039,"cache_creation_input_tokens":0}}}"#,
+        );
+        assert_eq!(u.cache_write, 0, "命中被误判成写入");
+        let (c, d) = calc(&r, &u, &ExtractedFeatures::default());
+        close(
+            c,
+            ((1052.0 - 1039.0) * 10.0 + 256.0 * 30.0 + 1039.0 * 0.5) / 1e6,
+        );
+        assert!(d.contains("1039读*0.5"), "detail = {}", d);
     }
 
     /// 阶梯已配 cache_write_rate 时优先于新增分档价
