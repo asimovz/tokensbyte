@@ -6,7 +6,8 @@
  */
 
 //! GET /v1/models & GET /api/v3/models
-//! 返回**该令牌真发得通**的模型：模型广场可见 ∩ 该用户等级配置的模型 ∩ 令牌模型白名单。
+//! 返回**该令牌真发得通**的模型：该用户等级配置的模型 ∩ 令牌模型白名单。
+//! 模型广场的「是否展示」开关只影响广场页面，不参与本接口。
 //! 响应格式兼容 OpenAI 标准（火山方舟 /api/v3/models 格式与 OpenAI 一致）。
 
 use crate::api::user_models::accessible_mids_for_user;
@@ -24,45 +25,6 @@ pub async fn list_models(
     State(state): State<Arc<AppState>>,
     Extension(token): Extension<ApiToken>,
 ) -> AppResult<Json<serde_json::Value>> {
-    // 首先读取模型广场配置，复用 whitelist/blacklist 逻辑筛选可见模型
-    let is_mp_enabled: bool = sqlx::query_scalar::<_, i64>(
-        &state
-            .db
-            .format_query("SELECT is_enabled FROM plugins WHERE name = 'model_marketplace'"),
-    )
-    .fetch_optional(&state.db.pool)
-    .await
-    .unwrap_or(None)
-        == Some(1);
-
-    let configs = if is_mp_enabled {
-        crate::api::plugins::load_plugin_configs_pub(&state, "model_marketplace")
-            .await
-            .unwrap_or_default()
-    } else {
-        std::collections::HashMap::new()
-    };
-    let display_mode = configs
-        .get("mp_display_mode")
-        .map(|s| s.as_str())
-        .unwrap_or("blacklist");
-    let is_blacklist = display_mode == "blacklist";
-
-    // 优化：如果为白名单模式且没有任何配置开启的模型，直接跳过数据库查询
-    let has_enabled_models = is_blacklist
-        || configs.iter().any(|(k, v)| {
-            k.starts_with("mp_model_id_")
-                && serde_json::from_str::<serde_json::Value>(v)
-                    .map(|json| json.get("enabled").and_then(|e| e.as_bool()) == Some(true))
-                    .unwrap_or(false)
-        });
-    if !has_enabled_models {
-        return Ok(Json(json!({
-            "object": "list",
-            "data": []
-        })));
-    }
-
     // 查询已启用的模型及其分类信息
     let models: Vec<crate::models::Model> = sqlx::query_as(
         &state
@@ -80,8 +42,6 @@ pub async fn list_models(
     .fetch_all(&state.db.pool)
     .await?;
 
-    // 读取模型广场配置，复用 whitelist/blacklist 逻辑筛选可见模型
-
     // 该令牌所属用户等级配置的模型（与用户模型抽屉、选渠判据同源）。
     // 取数失败直接上抛，不降级成空集合或全量列表。
     let allowed_mids = accessible_mids_for_user(&state, &token.user_id).await?;
@@ -89,20 +49,6 @@ pub async fn list_models(
     let mut data: Vec<serde_json::Value> = Vec::new();
 
     for m in &models {
-        // 模型广场可见性判断（与 get_marketplace_public 逻辑一致）
-        let config_key = format!("mp_model_id_{}", m.id);
-        let model_conf: serde_json::Value = configs
-            .get(&config_key)
-            .and_then(|s| serde_json::from_str(s).ok())
-            .unwrap_or(json!({}));
-        let is_enabled = model_conf
-            .get("enabled")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(is_blacklist); // 白名单模式默认隐藏，黑名单模式默认展示
-        if !is_enabled {
-            continue;
-        }
-
         // 等级收窄：该用户等级没有渠道配到的模型不返回
         if !allowed_mids.contains(&m.mid) {
             continue;
