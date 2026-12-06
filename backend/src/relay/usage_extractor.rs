@@ -986,9 +986,11 @@ fn apply_usage_max(u: &mut UsageTokens, usage: &Value) {
     assign_upstream_total(u, json_field_i32(usage, "total_tokens"));
     // Chat Completions: prompt_tokens_details；Responses: input_tokens_details
     assign_max(&mut u.cached, max_usage_detail_i32(usage, "cached_tokens"));
+    // 写缓存合并值：OpenAI 形状也可能只把它叫 cache_creation_input_tokens 嵌在 details 里
     assign_max(
         &mut u.cache_write,
-        max_usage_detail_i32(usage, "cache_write_tokens"),
+        max_usage_detail_i32(usage, "cache_write_tokens")
+            .max(max_usage_detail_i32(usage, "cache_creation_input_tokens")),
     );
     assign_max(
         &mut u.audio_tokens,
@@ -1021,16 +1023,24 @@ fn apply_usage_max(u: &mut UsageTokens, usage: &Value) {
     let mut w5 = 0;
     let mut w1 = 0;
     for det in ["prompt_tokens_details", "input_tokens_details"] {
-        if let Some(cc_node) = usage.get(det).and_then(|d| d.get("cache_creation")) {
+        let Some(det_obj) = usage.get(det) else {
+            continue;
+        };
+        if let Some(cc_node) = det_obj.get("cache_creation") {
             w5 = w5.max(json_field_i32(cc_node, "ephemeral_5m_input_tokens"));
             w1 = w1.max(json_field_i32(cc_node, "ephemeral_1h_input_tokens"));
         }
+        w5 = w5.max(json_field_i32(det_obj, "cache_write_5m_tokens"));
+        w1 = w1.max(json_field_i32(det_obj, "cache_write_1h_tokens"));
     }
     if w5 > 0 {
         assign_max(&mut u.cache_write_5m, w5);
     }
     if w1 > 0 {
         assign_max(&mut u.cache_write_1h, w1);
+    }
+    if w5 + w1 > 0 {
+        assign_max(&mut u.cache_write, w5 + w1);
     }
     // 根级缓存命中兜底：Claude cache_read_input_tokens / DeepSeek prompt_cache_hit_tokens
     if u.cached == 0 {

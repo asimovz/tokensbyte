@@ -392,8 +392,11 @@ pub async fn level_match_keys(
     Ok(keys)
 }
 
-/// 该用户等级配置的启用模型 `mid` 集合 —— `relay/router.rs` 选渠判据的反向枚举。
-/// `GET /v1/models`、`GET /tokens/available-models` 与上面的用户模型抽屉共用本判据。
+/// 该用户等级**显式配置**到的启用模型 `mid` 集合。
+/// 只认渠道里写了该等级（group_key 或等级 ID）的那些；「可用等级留空 = 不限等级」的渠道**不计入**，
+/// 与选渠可用的范围不同（这类渠道仍然能发通，只是不出现在模型列表里）。
+/// `GET /v1/models`、`GET /tokens/available-models` 共用本判据；后台用户模型抽屉另有展示。
+/// 取数失败上抛，不降级成空集合。
 pub async fn accessible_mids_for_user(
     state: &Arc<AppState>,
     user_id: &str,
@@ -443,7 +446,7 @@ pub async fn accessible_mids_for_user(
             exclude_user_groups,
             config,
         };
-        if channel_matches_user(&chan, &keys).is_none() {
+        if channel_matches_user(&chan, &keys) != Some(true) {
             continue;
         }
         for mid in expand_model_entries(&chan, &mid_set, &name_to_mids, &all_mids) {
