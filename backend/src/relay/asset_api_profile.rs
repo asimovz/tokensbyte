@@ -328,6 +328,7 @@ pub fn transform_response(
     action: &str,
     version: &str,
     upstream: &Value,
+    req: &Value,
 ) -> Result<Value, String> {
     let rs = &spec.response;
 
@@ -379,7 +380,7 @@ pub fn transform_response(
     };
 
     let result: Value = if let Some(list) = &rs.list {
-        build_list_result(list, &payload)
+        build_list_result(list, &payload, req)
     } else if !rs.id_path.is_empty() {
         // Create：取新建资源 ID
         let id = if rs.id_path == "$" {
@@ -417,9 +418,10 @@ pub fn transform_response(
     }))
 }
 
-/// List 回转：`Result.{target_key}[].Id` + `Result.TotalCount`，
-/// 精确对齐 `filter_ark_list_result` 的过滤约定。
-fn build_list_result(list: &ListSpec, payload: &Value) -> Value {
+/// List 回转：`Result.{target_key}[].Id`，页码请求额外回显 `Result.TotalCount`。
+/// 游标请求不补 TotalCount，与火山原生口径一致；
+/// 写 Id 是为了对齐 `filter_ark_list_result` 的过滤约定。
+fn build_list_result(list: &ListSpec, payload: &Value, req: &Value) -> Value {
     let items_src = path_get(payload, &list.items_path)
         .and_then(|v| v.as_array())
         .cloned()
@@ -444,8 +446,11 @@ fn build_list_result(list: &ListSpec, payload: &Value) -> Value {
     } else {
         list.target_key.clone()
     };
-    json!({
-        (target): items,
-        "TotalCount": total,
-    })
+    let mut out = json!({ (target): items });
+    if req.get("PageNumber").is_some() || req.get("PageSize").is_some() {
+        out.as_object_mut()
+            .unwrap()
+            .insert("TotalCount".to_string(), json!(total));
+    }
+    out
 }
