@@ -514,21 +514,40 @@ fn filter_ark_list_result(res: &mut serde_json::Value, owned: &HashSet<String>) 
         else {
             continue;
         };
+        // 火山原生口径：上游给了 TotalCount 才按过滤条数修正，游标分页不凭空补字段
         let removed = before - after;
-        let total = result
-            .get("TotalCount")
-            .and_then(|v| v.as_i64())
-            .map(|total| (total - removed).max(0))
-            .unwrap_or(after);
-        if let Some(obj) = result.as_object_mut() {
-            obj.insert("TotalCount".to_string(), serde_json::json!(total));
+        let upstream_total = result.get("TotalCount").and_then(|v| v.as_i64());
+        if let Some(total) = upstream_total {
+            if let Some(obj) = result.as_object_mut() {
+                obj.insert(
+                    "TotalCount".to_string(),
+                    serde_json::json!(total.saturating_sub(removed).max(0)),
+                );
+            }
         }
         return;
     }
 }
 
 /// 构造空的 List 成功响应（用户无本地归属时短路，避免泄露全量）
-fn empty_ark_list_response(action: &str, version: &str, region: &str) -> Response {
+/// 分页字段对齐火山：页码请求回显 PageNumber/PageSize + TotalCount，游标请求只回 Items
+fn empty_ark_list_response(
+    action: &str,
+    version: &str,
+    region: &str,
+    req: Option<&serde_json::Value>,
+) -> Response {
+    let mut result = serde_json::Map::new();
+    result.insert("Items".to_string(), serde_json::json!([]));
+    if req.is_some_and(|r| r.get("PageNumber").is_some() || r.get("PageSize").is_some()) {
+        let req = req.unwrap();
+        for key in ["PageNumber", "PageSize"] {
+            if let Some(v) = req.get(key) {
+                result.insert(key.to_string(), v.clone());
+            }
+        }
+        result.insert("TotalCount".to_string(), serde_json::json!(0));
+    }
     let body = serde_json::json!({
         "ResponseMetadata": {
             "Action": action,
@@ -536,10 +555,7 @@ fn empty_ark_list_response(action: &str, version: &str, region: &str) -> Respons
             "Service": "ark",
             "Region": region,
         },
-        "Result": {
-            "Items": [],
-            "TotalCount": 0,
-        }
+        "Result": serde_json::Value::Object(result),
     });
     Response::builder()
         .header("Content-Type", "application/json")
@@ -998,6 +1014,7 @@ pub async fn ark_asset_proxy(
                             &action,
                             &version,
                             &volc_config.region,
+                            Some(&body),
                         ));
                     }
                     let owned_groups = load_owned_ark_ids(
@@ -1025,6 +1042,7 @@ pub async fn ark_asset_proxy(
                             &action,
                             &version,
                             &volc_config.region,
+                            Some(&body),
                         ));
                     }
                     list_owned_ids = Some(owned_groups);
@@ -1305,7 +1323,12 @@ async fn ark_asset_upstream_passthrough(
                 )
                 .await;
                 if owned_assets.is_empty() {
-                    return Ok(empty_ark_list_response(&action, &version, "cn-north-1"));
+                    return Ok(empty_ark_list_response(
+                        &action,
+                        &version,
+                        "cn-north-1",
+                        Some(&body),
+                    ));
                 }
                 let owned_groups = load_owned_ark_ids(
                     state,
@@ -1328,7 +1351,12 @@ async fn ark_asset_upstream_passthrough(
                 )
                 .await;
                 if owned_groups.is_empty() {
-                    return Ok(empty_ark_list_response(&action, &version, "cn-north-1"));
+                    return Ok(empty_ark_list_response(
+                        &action,
+                        &version,
+                        "cn-north-1",
+                        Some(&body),
+                    ));
                 }
                 list_owned_ids = Some(owned_groups);
             }
@@ -1372,7 +1400,7 @@ async fn ark_asset_upstream_passthrough(
                 auth: Some(&auth),
             };
             match uac::call_upstream_http(&ctx, method, &path, up_body.as_ref()).await {
-                Ok(v) => match aap::transform_response(spec, &action, &version, &v) {
+                Ok(v) => match aap::transform_response(spec, &action, &version, &v, &body) {
                     Ok(envelope) => envelope,
                     Err(msg) => {
                         tracing::error!(
@@ -1998,6 +2026,21 @@ mod ark_asset_contract_tests {
         filter_ark_list_result(&mut response, &owned);
         assert_eq!(response["Result"]["Items"], json!([]));
         assert_eq!(response["Result"]["TotalCount"], json!(0));
+    }
+
+    #[test]
+    fn list_cursor_response_without_total_count_is_not_augmented() {
+        let owned = HashSet::from(["asset-a".to_string()]);
+        let mut response = json!({
+            "Result": {
+                "Items": [{"Id": "asset-a"}, {"Id": "foreign"}],
+                "NextCursor": "cursor-1"
+            }
+        });
+        filter_ark_list_result(&mut response, &owned);
+        assert_eq!(response["Result"]["Items"], json!([{"Id": "asset-a"}]));
+        assert!(response["Result"].get("TotalCount").is_none());
+        assert_eq!(response["Result"]["NextCursor"], json!("cursor-1"));
     }
 
     #[test]
