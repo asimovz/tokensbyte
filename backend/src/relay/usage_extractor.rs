@@ -47,6 +47,9 @@ pub struct ExtractedFeatures {
     pub time_multiplier: Option<f64>,
     /// 输入/参考视频总时长（秒），取自上游 usage，仅 video_seconds_io 消费
     pub video_ref_seconds: Option<f64>,
+    /// 生成视频时长（秒），取自上游 usage 的 output 明细，仅 video_seconds_io 消费
+    /// （上游 total/duration 可能已把输入秒算进去，直接用它会把输入侧双计）
+    pub video_gen_seconds: Option<f64>,
     /// 显式缓存创建 5m 档 Token 数（上游给了 TTL 明细时才有值）
     pub cache_creation_5m: Option<i32>,
     /// 显式缓存创建 1h 档 Token 数
@@ -312,6 +315,7 @@ pub fn extract_request_features(body: &Value) -> ExtractedFeatures {
     let mut has_audio = false;
     let mut duration_seconds = None;
     let mut video_ref_seconds = None;
+    let mut video_gen_seconds = None;
 
     // service_tier：根 / parameters；腾讯云 OffPeak=Enabled → flex
     let service_tier = body
@@ -507,6 +511,36 @@ pub fn extract_request_features(body: &Value) -> ExtractedFeatures {
         {
             video_ref_seconds = Some(in_sec);
         }
+        // 生成秒单独取：上游 duration/total_seconds 可能已把输入秒算进总量（水泽 happywan 即如此）
+        if let Some(out_sec) = usage
+            .get("output_video_duration")
+            .or_else(|| usage.get("output_seconds"))
+            .or_else(|| usage.get("OutputSeconds"))
+            .and_then(parse_json_f64)
+            .filter(|&d| d > 0.0)
+        {
+            video_gen_seconds = Some(out_sec);
+        }
+    }
+    // 拆分秒数也可能只出现在上游 billing 块里
+    if let Some(billing) = body
+        .get("billing")
+        .or_else(|| body.get("task").and_then(|t| t.get("billing")))
+        .or_else(|| body.get("result").and_then(|t| t.get("billing")))
+        .or_else(|| body.get("data").and_then(|t| t.get("billing")))
+    {
+        if video_ref_seconds.is_none() {
+            video_ref_seconds = billing
+                .get("input_duration_seconds")
+                .and_then(parse_json_f64)
+                .filter(|&d| d > 0.0);
+        }
+        if video_gen_seconds.is_none() {
+            video_gen_seconds = billing
+                .get("output_duration_seconds")
+                .and_then(parse_json_f64)
+                .filter(|&d| d > 0.0);
+        }
     }
     if input_images.is_none() {
         input_images = body
@@ -612,6 +646,7 @@ pub fn extract_request_features(body: &Value) -> ExtractedFeatures {
         web_search: None,
         time_multiplier: None,
         video_ref_seconds,
+        video_gen_seconds,
         cache_creation_5m: None,
         cache_creation_1h: None,
         cache_ttl_declared: scan_cache_ttl(body),
@@ -636,6 +671,7 @@ impl ExtractedFeatures {
         // 峰谷快照：已锁定的值不被后续 merge 冲掉
         set_opt_if_none(&mut self.time_multiplier, other.time_multiplier);
         overwrite_if_some(&mut self.video_ref_seconds, other.video_ref_seconds);
+        overwrite_if_some(&mut self.video_gen_seconds, other.video_gen_seconds);
         // 请求侧声明的 ttl 与 usage 侧的 TTL 明细：先有者保留，后续 merge 不冲空
         set_opt_if_none(&mut self.cache_ttl_declared, other.cache_ttl_declared);
         set_opt_if_none(&mut self.cache_creation_5m, other.cache_creation_5m);

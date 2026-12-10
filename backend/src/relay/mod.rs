@@ -772,6 +772,8 @@ fn compute_cost_raw(
             } else if rule.billing_rule == "video_seconds_io" {
                 // 生成秒 × 生成秒单价 + 输入参考秒 × 输入秒单价 + 输入图超额（free_image_count，缺省 5）
                 let in_dur = features.video_ref_seconds.unwrap_or(0.0);
+                // duration/total_seconds 有的上游已把输入秒算进总量，故优先用上游单独给的生成秒
+                let gen_dur = features.video_gen_seconds.unwrap_or(dur);
                 let res = features.resolution.as_deref();
                 let mut in_rate = 0.0;
                 let mut out_rate = rate;
@@ -812,14 +814,21 @@ fn compute_cost_raw(
                 let billable_images = (input_images - free_images).max(0);
                 let image_rate = rule.prompt_rate;
                 let total_cost =
-                    (dur * out_rate + in_dur * in_rate + billable_images as f64 * image_rate)
+                    (gen_dur * out_rate + in_dur * in_rate + billable_images as f64 * image_rate)
                         * discount;
+                // 明细带上上游总秒，便于对账时看出输入秒未被双计
+                let total_note = match features.video_gen_seconds {
+                    Some(g) if (g - dur).abs() > 1e-6 => {
+                        format!(" [上游总时长{:.2}秒]", dur)
+                    }
+                    _ => String::new(),
+                };
                 return (
                     total_cost,
                     format!(
-                        "{} -> (生成:{:.2}秒*{} + 输入:{:.2}秒*{} + 输入图超额:{}张(共{}张,免费{}张)*{}元/张)*{:.2}倍率",
+                        "{} -> (生成:{:.2}秒*{} + 输入:{:.2}秒*{} + 输入图超额:{}张(共{}张,免费{}张)*{}元/张)*{:.2}倍率{}",
                         detail_desc,
-                        dur,
+                        gen_dur,
                         out_rate,
                         in_dur,
                         in_rate,
@@ -827,7 +836,8 @@ fn compute_cost_raw(
                         input_images,
                         free_images,
                         image_rate,
-                        discount
+                        discount,
+                        total_note
                     ),
                 );
             } else if rule.billing_rule == "video_quality" {
@@ -2108,6 +2118,59 @@ mod billing_io_tests {
         let mut f = ExtractedFeatures { video_ref_seconds: Some(1.0), ..Default::default() };
         f.merge(extract_request_features(&json!({ "usage": { "input_video_duration": 7.0 } })));
         assert_eq!(f.video_ref_seconds, Some(7.0));
+    }
+
+    /// 生成秒别名：usage 的 output 明细优先，其次上游 billing 块的拆分秒数
+    #[test]
+    fn video_gen_seconds_read_from_usage_and_billing_aliases() {
+        for key in ["output_video_duration", "output_seconds", "OutputSeconds"] {
+            let mut u = serde_json::Map::new();
+            u.insert(key.to_string(), json!(5.0));
+            let f = extract_request_features(&json!({ "usage": u }));
+            assert_eq!(f.video_gen_seconds, Some(5.0), "key={}", key);
+        }
+        let f = extract_request_features(&json!({
+            "usage": { "duration": 15.0, "input_video_duration": 10.0 },
+            "billing": { "input_duration_seconds": 10.0, "output_duration_seconds": 5.0 },
+        }));
+        assert_eq!(f.video_gen_seconds, Some(5.0));
+        assert_eq!(f.video_ref_seconds, Some(10.0));
+        assert_eq!(f.duration_seconds, Some(15.0));
+        // 无 usage 明细、只有 billing 时也应拆出两档
+        let f = extract_request_features(&json!({
+            "billing": { "input_duration_seconds": 10.0, "output_duration_seconds": 5.0 },
+        }));
+        assert_eq!(f.video_gen_seconds, Some(5.0));
+        assert_eq!(f.video_ref_seconds, Some(10.0));
+        // 拆分字段缺失/非正 ⇒ 不凭空造，保持 None
+        for v in [json!(0), json!(-1), json!(null), json!("abc")] {
+            let f = extract_request_features(&json!({ "usage": { "output_seconds": v } }));
+            assert_eq!(f.video_gen_seconds, None, "v={}", v);
+        }
+        let mut f = ExtractedFeatures { video_gen_seconds: Some(1.0), ..Default::default() };
+        f.merge(extract_request_features(&json!({ "usage": { "output_seconds": 5.0 } })));
+        assert_eq!(f.video_gen_seconds, Some(5.0));
+    }
+
+    /// 水泽 happywan 原样回包：duration 15 已含输入 10，按 5 生成秒 + 10 输入秒收费
+    #[test]
+    fn video_io_charges_output_seconds_not_upstream_total() {
+        let r = rule("duration", "video_seconds_io",
+            json!([{ "resolution": "720p", "input_rate": 0.6, "rate": 0.6, "enabled": true }]),
+            json!({ "free_image_count": 0 }));
+        let body = json!({
+            "resolution": "720P",
+            "usage": { "video_count": 1, "duration": 15.0, "input_video_duration": 10.0,
+                       "output_video_duration": 5.0, "SR": 720, "fps": 24, "ratio": "16:9" },
+            "billing": { "input_duration_seconds": 10.0, "output_duration_seconds": 5.0,
+                         "billable_duration_seconds": 15.0, "settled": true },
+        });
+        let f = extract_request_features(&body);
+        let (c, d) = cost(&r, &f, 1.0);
+        close(c, 5.0 * 0.6 + 10.0 * 0.6);
+        assert!(d.contains("生成:5.00秒"), "detail = {}", d);
+        assert!(d.contains("输入:10.00秒"), "detail = {}", d);
+        assert!(d.contains("[上游总时长15.00秒]"), "detail = {}", d);
     }
 }
 
