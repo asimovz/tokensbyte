@@ -8,13 +8,14 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { Card, Table, Button, Space, Form, Input, Switch, message, Popconfirm, Tag, Radio, InputNumber, Row, Col, Typography, Grid, Tooltip, Select, Modal, TimePicker, Alert } from 'antd';
 import MobileCardList, { MobileCard, CardRow, CardActions } from '../../components/MobileCardList';
-import { PlusOutlined, EditOutlined, DeleteOutlined, DeleteTwoTone } from '@ant-design/icons';
+import { PlusOutlined, EditOutlined, DeleteOutlined, DeleteTwoTone, CopyOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import request from '../../utils/request';
 import useSettingsStore from '../../store/settings';
 import RateDisplay from './RateDisplay';
 import { useThemeStore } from '../../store/theme';
 import { formDefaultFreeImageCount, resolveFreeImageCount } from '../../utils/billingFreeImages';
+import { nextCopyName } from '../../utils/copyName';
 import dayjs from 'dayjs';
 import utc from 'dayjs/plugin/utc';
 import timezone from 'dayjs/plugin/timezone';
@@ -657,6 +658,18 @@ const BillingRules: React.FC = () => {
     setIsModalVisible(true);
   };
 
+  // 复制新增：复用编辑的全部回显预处理，只把提交切回新建。
+  // PID 必须清空 —— 新建路径只收「5 位数字 + 6 开头 + 未被占用」，带源 PID（系统规则是 7 开头）会被直接打回，
+  // 留空则由后端重新分配一个（api/billing_rules.rs:72-88）。
+  const handleCopy = (item: BillingRuleData) => {
+    handleEdit(item);
+    setEditingItem(null);
+    form.setFieldsValue({
+      name: nextCopyName(item.name, items.map(i => i.name)),
+      pid: '',
+    });
+  };
+
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const editId = params.get('edit_id');
@@ -1073,6 +1086,9 @@ const BillingRules: React.FC = () => {
       render: (_: any, record: BillingRuleData) => (
         <Space>
           <Button icon={<EditOutlined />} onClick={() => handleEdit(record)} size="small" />
+          <Tooltip title="复制新增">
+            <Button icon={<CopyOutlined />} onClick={() => handleCopy(record)} size="small" />
+          </Tooltip>
           {record.is_system === 1 ? (
             <Tooltip title="系统内置规则，不可删除">
               <Button icon={<DeleteOutlined />} disabled size="small" />
@@ -1217,6 +1233,9 @@ const BillingRules: React.FC = () => {
                     <CardRow label="最后修改"><Text type="secondary" style={{ fontSize: 12 }}>{record.updated_at ? dayjs(record.updated_at).format('YYYY-MM-DD HH:mm:ss') : '-'}</Text></CardRow>
                     <CardActions>
                       <Button size="small" icon={<EditOutlined />} onClick={() => handleEdit(record)} />
+                      <Tooltip title="复制新增">
+                        <Button size="small" icon={<CopyOutlined />} onClick={() => handleCopy(record)} />
+                      </Tooltip>
                       {record.is_system === 1 ? (
                         <Tooltip title="系统内置规则，不可删除">
                           <Button size="small" icon={<DeleteOutlined />} disabled />

@@ -8,9 +8,10 @@
 import React, { useState, useEffect } from 'react';
 import { Card, Table, Button, Space, Form, Input, Switch, message, Popconfirm, Modal, Tag, Select, Alert, Popover, Grid, Typography, Tooltip, Radio, InputNumber } from 'antd';
 import MobileCardList, { MobileCard, CardRow, CardActions } from '../../components/MobileCardList';
-import { PlusOutlined, EditOutlined, DeleteOutlined, CodeOutlined, QuestionCircleOutlined } from '@ant-design/icons';
+import { PlusOutlined, EditOutlined, DeleteOutlined, CodeOutlined, QuestionCircleOutlined, CopyOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import request from '../../utils/request';
+import { nextCopyName } from '../../utils/copyName';
 import { useThemeStore } from '../../store/theme';
 
 const { TextArea } = Input;
@@ -254,6 +255,13 @@ const ForwardRules: React.FC = () => {
     setIsModalVisible(true);
   };
 
+  // 复制新增：复用编辑的全部回显预处理，只把提交切回新建
+  const handleCopy = (item: ForwardRule) => {
+    handleEdit(item);
+    setEditingItem(null);
+    form.setFieldsValue({ name: nextCopyName(item.name, items.map((i) => i.name)) });
+  };
+
   const handleStatusChange = async (record: ForwardRule, checked: boolean) => {
     try {
       await request.put(`/forward-rules/${record.id}`, {
@@ -454,6 +462,9 @@ const ForwardRules: React.FC = () => {
       render: (_: any, record: ForwardRule) => (
         <Space>
           <Button icon={<EditOutlined />} onClick={() => handleEdit(record)} size="small" />
+          <Tooltip title="复制新增">
+            <Button icon={<CopyOutlined />} onClick={() => handleCopy(record)} size="small" />
+          </Tooltip>
           {record.is_system === 1 ? (
             <Tooltip title="系统内置规则，不可删除">
               <Button icon={<DeleteOutlined />} disabled size="small" />
@@ -751,6 +762,9 @@ const ForwardRules: React.FC = () => {
                   <CardActions>
                     <Button size="small" type="dashed" icon={<CodeOutlined />} onClick={() => viewConfigJson(record.config_json)}>JSON</Button>
                     <Button size="small" icon={<EditOutlined />} onClick={() => handleEdit(record)} />
+                    <Tooltip title="复制新增">
+                      <Button size="small" icon={<CopyOutlined />} onClick={() => handleCopy(record)} />
+                    </Tooltip>
                     {record.is_system === 1 ? (
                       <Tooltip title="系统内置规则，不可删除">
                         <Button size="small" icon={<DeleteOutlined />} disabled />

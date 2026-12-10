@@ -8,11 +8,12 @@
 import React, { useEffect, useState, useMemo, useRef } from 'react';
 import { Table, Button, Space, Tag, Modal, Form, Input, InputNumber, message, Popconfirm, Card, Typography, Select, Row, Col, Switch, Grid, Radio, Empty, Pagination, Tooltip, Checkbox, Segmented } from 'antd';
 import MobileCardList, { MobileCard, CardRow, CardActions } from '../../components/MobileCardList';
-import { PlusOutlined, EditOutlined, DeleteOutlined, SearchOutlined, RightOutlined, ArrowLeftOutlined, ArrowRightOutlined, CloseOutlined, FilterOutlined, FolderOutlined, UnorderedListOutlined, SettingOutlined, CheckSquareOutlined, CheckCircleOutlined, StopOutlined, FileTextOutlined, FileOutlined } from '@ant-design/icons';
+import { PlusOutlined, EditOutlined, DeleteOutlined, SearchOutlined, RightOutlined, ArrowLeftOutlined, ArrowRightOutlined, CloseOutlined, FilterOutlined, FolderOutlined, UnorderedListOutlined, SettingOutlined, CheckSquareOutlined, CheckCircleOutlined, StopOutlined, FileTextOutlined, FileOutlined, CopyOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import request from '../../utils/request';
 import { QueryGuard, isRequestAborted } from '../../utils/queryGuard';
 import { modelMatchesKeyword } from '../../utils/modelKeywordMatch';
+import { nextCopyName } from '../../utils/copyName';
 import { buildClassificationParams, type ModelSourceFilter } from '../../utils/classificationParams';
 import useSettingsStore from '../../store/settings';
 import { type ModelModel } from '../../types';
@@ -750,6 +751,17 @@ const Models: React.FC = () => {
     setIsModalVisible(true);
   };
 
+  // 复制新增：复用编辑的全部回显预处理，只把提交切回新建；mid 与 is_system 由后端重新定。
+  // 副本强制「未启用」—— 源模型可能正在对外服务，复制出来那行不该立刻接流量，由管理员手动开。
+  const handleCopy = (record: ModelModel) => {
+    handleEdit(record);
+    setEditingModel(null);
+    form.setFieldsValue({
+      name: nextCopyName(record.name, models.map(m => m.name)),
+      is_active: false,
+    });
+  };
+
   const handleDelete = async (id: number) => {
     try {
       await request.delete(`/models/${id}`);
@@ -1277,10 +1289,13 @@ const Models: React.FC = () => {
     {
       title: t('common.actions'),
       key: 'actions',
-      width: 100,
+      width: 150,
       render: (_: unknown, record: ModelModel) => (
         <Space size={4}>
           <Button icon={<EditOutlined />} onClick={() => handleEdit(record)} />
+          <Tooltip title="复制新增">
+            <Button icon={<CopyOutlined />} onClick={() => handleCopy(record)} />
+          </Tooltip>
           {record.is_system === 1 ? (
             <Tooltip title={t('models.cannot_delete_system')}>
               <Button icon={<DeleteOutlined />} disabled />
@@ -1890,6 +1905,9 @@ const Models: React.FC = () => {
                 )}
                 <CardActions>
                   <Button size="small" icon={<EditOutlined />} onClick={() => handleEdit(record)} />
+                  <Tooltip title="复制新增">
+                    <Button size="small" icon={<CopyOutlined />} onClick={() => handleCopy(record)} />
+                  </Tooltip>
                   {record.is_system === 1 ? (
                     <Tooltip title={t('models.cannot_delete_system')}>
                       <Button size="small" icon={<DeleteOutlined />} disabled />
