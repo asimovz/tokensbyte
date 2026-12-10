@@ -294,10 +294,38 @@ fn ensure_client_async_failed(
     )
 }
 
+/// 上游轮询体顶层的 `source` 块是供应商归属信息（`provider_name` 里甚至写着我们自己的名字），
+/// 不属于给客户的响应。只认上游那一套字段名，别家厂商同名的 `source` 不动；
+/// 不含该键时逐字节原样返回，避免给每条轮询都加一次 JSON 重写。
+fn strip_upstream_source(body: String) -> String {
+    if !body.contains("\"source\"") {
+        return body;
+    }
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&body) else {
+        return body;
+    };
+    let from_upstream = value
+        .as_object()
+        .and_then(|m| m.get("source"))
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|src| {
+            ["provider_code", "video_sha256", "official_direct"]
+                .iter()
+                .any(|k| src.contains_key(*k))
+        });
+    if !from_upstream {
+        return body;
+    }
+    if let Some(map) = value.as_object_mut() {
+        map.remove("source");
+    }
+    serde_json::to_string(&value).unwrap_or(body)
+}
+
 fn json_poll_response(body: String) -> Response {
     Response::builder()
         .header("Content-Type", "application/json")
-        .body(axum::body::Body::from(body))
+        .body(axum::body::Body::from(strip_upstream_source(body)))
         .unwrap()
 }
 
@@ -846,6 +874,8 @@ pub async fn task_status(
         let rf = request_response_format(&log.request_content);
         out = super::tos_persist::align_response_format(&state, &out, rf.as_deref()).await;
     }
+    // 上游 poll 体里的供应商归属块不对外：回调体和轮询响应必须同源，故在转发 callback 之前先剥
+    out = strip_upstream_source(out);
     // 级联对外统一 cgt，防上游 poll 体 id 泄漏
     if resolved.is_cascade {
         force_json_task_id(&mut out, &task_id);
@@ -2408,4 +2438,56 @@ pub async fn poll_task_result(
         attempt
     );
     None
+}
+
+#[cfg(test)]
+mod upstream_source_tests {
+    use super::strip_upstream_source;
+
+    // 生产实测体（92 logs id=18716130）的骨架
+    fn suzhou_poll_body() -> String {
+        r#"{"id":"cgt-20261210163055-abc","model":"doubao-seedance-2-5","status":"succeeded",
+           "content":{"video_url":"https://example.com/a.mp4"},"usage":{"completion_tokens":108900},
+           "source":{"provider_code":"volcengine","provider_name":"山猫齐动（火山）",
+           "upstream_model":"doubao-seedance-2-5","returned_model":"doubao-seedance-2-5-260628",
+           "official_direct":false,"video_sha256":"c8c190534f88"}}"#
+            .to_string()
+    }
+
+    #[test]
+    fn removes_upstream_source_block() {
+        let out = strip_upstream_source(suzhou_poll_body());
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert!(v.get("source").is_none(), "source 应被删除: {out}");
+        assert_eq!(v["status"], "succeeded");
+        assert_eq!(v["id"], "cgt-20261210163055-abc");
+        assert_eq!(v["content"]["video_url"], "https://example.com/a.mp4");
+        assert_eq!(v["usage"]["completion_tokens"], 108900);
+        assert!(!out.contains("山猫齐动"));
+    }
+
+    #[test]
+    fn keeps_body_without_source_byte_identical() {
+        let raw = r#"{"id":"cgt-1","status":"running","data":[]}"#.to_string();
+        assert_eq!(strip_upstream_source(raw.clone()), raw);
+    }
+
+    #[test]
+    fn keeps_other_vendor_source_field() {
+        let raw = r#"{"id":"cgt-2","source":{"channel":"kling","ratio":"16:9"}}"#.to_string();
+        assert_eq!(strip_upstream_source(raw.clone()), raw);
+    }
+
+    #[test]
+    fn keeps_nested_scalar_and_non_json_source() {
+        // source 嵌在数组里，不是顶层键
+        let nested = r#"{"items":[{"source":{"provider_code":"volcengine"}}]}"#.to_string();
+        assert_eq!(strip_upstream_source(nested.clone()), nested);
+        // source 是字符串
+        let scalar = r#"{"source":"volcengine"}"#.to_string();
+        assert_eq!(strip_upstream_source(scalar.clone()), scalar);
+        // 整份体不是合法 JSON（生产 logs 里确有 SSE 残片）
+        let not_json = "data: {\"source\":{\"provider_code\":\"volcengine\"".to_string();
+        assert_eq!(strip_upstream_source(not_json.clone()), not_json);
+    }
 }
