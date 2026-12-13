@@ -8,6 +8,9 @@
 import React from 'react';
 import { Space, Tag, Typography, Tooltip } from 'antd';
 import { resolveFreeImageCount } from '../../utils/billingFreeImages';
+import { formatWeekdayRange, isAllWeekdays } from '../../utils/timeMultipliers';
+
+const ZH_WEEKDAY_LABELS = ['一', '二', '三', '四', '五', '六', '日'];
 
 const { Text } = Typography;
 
@@ -454,6 +457,8 @@ const RateDisplay: React.FC<RateDisplayProps> = ({ rule, currencySymbol, formatP
   };
 
   const hasTimeMultipliers = ext?.enable_time_multipliers && Array.isArray(ext.time_multipliers) && ext.time_multipliers.length > 0;
+  const invertRemainder = Number(ext?.invert_remainder_multiplier);
+  const invertRemainderOk = ext?.invert_remainder_multiplier != null && Number.isFinite(invertRemainder) && invertRemainder >= 0;
   const titleLabel = hideRuleLabel ? '计费' : ruleLabel;
 
   return (
@@ -464,15 +469,26 @@ const RateDisplay: React.FC<RateDisplayProps> = ({ rule, currencySymbol, formatP
         {hasTimeMultipliers && (
           <Tooltip title={
             <div>
-              <div style={{ fontWeight: 600, marginBottom: 4 }}>已启用时间段价格倍率 (共 {ext.time_multipliers.length} 个时段):</div>
-              {ext.time_multipliers.map((tm: any, i: number) => (
-                <div key={i} style={{ fontSize: 11 }}>
-                  {tm.start} - {tm.end}: <b>{Number(tm.multiplier).toFixed(2)}倍</b>
-                </div>
-              ))}
+              <div style={{ fontWeight: 600, marginBottom: 4 }}>
+                已启用时段倍率 (共 {ext.time_multipliers.length} 条，相对上方默认价)
+                {invertRemainderOk ? ` · 未规划 ${invertRemainder.toFixed(2)} 倍` : ''}
+              </div>
+              {ext.time_multipliers.map((tm: any, i: number) => {
+                const daysText = isAllWeekdays(tm.days) ? '每天' : formatWeekdayRange(tm.days, ZH_WEEKDAY_LABELS);
+                const ratio = Number(tm.multiplier);
+                const allDay = !!tm.all_day;
+                return (
+                  <div key={i} style={{ fontSize: 11 }}>
+                    {allDay ? '全天' : `${tm.start} - ${tm.end}`} {daysText}: <b>{ratio.toFixed(2)}倍</b>
+                    {allDay ? '（可被更细时段覆盖）' : ''}
+                  </div>
+                );
+              })}
             </div>
           }>
-            <Tag color="volcano" style={{ margin: 0, padding: '0 4px', fontSize: 10, lineHeight: '14px' }}>峰谷启用</Tag>
+            <Tag color="volcano" style={{ margin: 0, padding: '0 4px', fontSize: 10, lineHeight: '14px' }}>
+              时段倍率
+            </Tag>
           </Tooltip>
         )}
       </div>

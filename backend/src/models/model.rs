@@ -6,6 +6,7 @@
  */
 
 #![allow(dead_code)]
+use chrono::Datelike;
 use crate::time_system::DbTs;
 use serde::{Deserialize, Serialize};
 
@@ -99,23 +100,173 @@ fn default_applied_multiplier() -> f64 {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TimeMultiplier {
+    #[serde(default)]
     pub start: String,
+    #[serde(default)]
     pub end: String,
     pub multiplier: f64,
+    /// ISO 星期 1=周一 … 7=周日。空或缺省 = 每天
+    #[serde(default, deserialize_with = "deserialize_days")]
+    pub days: Vec<u8>,
+    /// 勾选日全天生效，不看 start/end；与同日时段并存时时段优先
+    #[serde(default)]
+    pub all_day: bool,
+}
+
+fn deserialize_days<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+    Ok(Option::<Vec<u8>>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct TimeMultiplierConfig {
+    #[serde(default)]
+    enable_time_multipliers: bool,
+    #[serde(default)]
+    invert_time_multipliers: bool,
+    /// 反向开启时，未命中时段且当天没有全天规则时用此倍率；缺省则兼容旧逻辑 `1/窗口倍率`
+    #[serde(default)]
+    invert_remainder_multiplier: Option<f64>,
+    #[serde(default)]
+    time_multipliers: Vec<TimeMultiplier>,
+}
+
+fn prev_weekday(weekday: chrono::Weekday) -> chrono::Weekday {
+    use chrono::Weekday::*;
+    match weekday {
+        Mon => Sun,
+        Tue => Mon,
+        Wed => Tue,
+        Thu => Wed,
+        Fri => Thu,
+        Sat => Fri,
+        Sun => Sat,
+    }
+}
+
+fn weekday_applies(days: &[u8], weekday: chrono::Weekday) -> bool {
+    if days.is_empty() {
+        return true;
+    }
+    let n = weekday.number_from_monday() as u8;
+    days.contains(&n)
+}
+
+fn invert_remainder(multipliers: &[TimeMultiplier], weekday: chrono::Weekday) -> f64 {
+    let Some(item) = multipliers
+        .iter()
+        .find(|item| !item.all_day && weekday_applies(&item.days, weekday))
+    else {
+        return 1.0;
+    };
+    if item.multiplier <= 0.0 {
+        1.0
+    } else {
+        1.0 / item.multiplier
+    }
+}
+
+fn invert_rest_rate(
+    multipliers: &[TimeMultiplier],
+    weekday: chrono::Weekday,
+    remainder: Option<f64>,
+) -> f64 {
+    if !multipliers
+        .iter()
+        .any(|item| !item.all_day && weekday_applies(&item.days, weekday))
+    {
+        return 1.0;
+    }
+    if let Some(r) = remainder {
+        if r >= 0.0 {
+            return r;
+        }
+    }
+    invert_remainder(multipliers, weekday)
+}
+
+fn day_has_all_day(multipliers: &[TimeMultiplier], weekday: chrono::Weekday) -> bool {
+    multipliers
+        .iter()
+        .any(|item| item.all_day && weekday_applies(&item.days, weekday))
+}
+
+/// 半开区间 `[start, end)`；跨天窗口归属起始日，次日凌晨仍按起始日的 `days` 判定
+fn interval_matches(
+    item: &TimeMultiplier,
+    current_time: chrono::NaiveTime,
+    weekday: chrono::Weekday,
+) -> bool {
+    if item.all_day {
+        return false;
+    }
+    let Ok(start_t) = chrono::NaiveTime::parse_from_str(&item.start, "%H:%M") else {
+        return false;
+    };
+    let Ok(end_t) = chrono::NaiveTime::parse_from_str(&item.end, "%H:%M") else {
+        return false;
+    };
+    if start_t > end_t {
+        if current_time >= start_t {
+            weekday_applies(&item.days, weekday)
+        } else if current_time < end_t {
+            weekday_applies(&item.days, prev_weekday(weekday))
+        } else {
+            false
+        }
+    } else {
+        current_time >= start_t
+            && current_time < end_t
+            && weekday_applies(&item.days, weekday)
+    }
+}
+
+fn resolve_time_multiplier(
+    multipliers: &[TimeMultiplier],
+    invert: bool,
+    remainder: Option<f64>,
+    current_time: chrono::NaiveTime,
+    weekday: chrono::Weekday,
+) -> f64 {
+    if multipliers.is_empty() {
+        return 1.0;
+    }
+    let matched = multipliers
+        .iter()
+        .find(|item| interval_matches(item, current_time, weekday));
+    if let Some(item) = matched {
+        // 未填剩余倍率时保持旧反向：窗口改成 1.00；填了则窗口用填写值（即模型当前价）
+        if invert && remainder.is_none() && !day_has_all_day(multipliers, weekday) {
+            return 1.0;
+        }
+        return item.multiplier;
+    }
+    if let Some(item) = multipliers
+        .iter()
+        .find(|item| item.all_day && weekday_applies(&item.days, weekday))
+    {
+        return item.multiplier;
+    }
+    // 未规划倍率是一等配置：只要填了就生效，不必再开 invert。
+    // 旧反向（invert 且未填剩余）仍走倒数。
+    if remainder.is_some() || invert {
+        invert_rest_rate(multipliers, weekday, remainder)
+    } else {
+        1.0
+    }
 }
 
 impl BillingRule {
+    fn time_multiplier_config(&self) -> Option<TimeMultiplierConfig> {
+        if self.extended_config.is_empty() || self.extended_config == "{}" {
+            return None;
+        }
+        serde_json::from_str(&self.extended_config).ok()
+    }
+
     /// 是否启用时间段价格倍率（须显式 `enable_time_multipliers: true`）
     fn time_multipliers_enabled(&self) -> bool {
-        if self.extended_config.is_empty() || self.extended_config == "{}" {
-            return false;
-        }
-        let Ok(config) = serde_json::from_str::<serde_json::Value>(&self.extended_config) else {
-            return false;
-        };
-        config
-            .get("enable_time_multipliers")
-            .and_then(|v| v.as_bool())
+        self.time_multiplier_config()
+            .map(|c| c.enable_time_multipliers)
             .unwrap_or(false)
     }
 
@@ -126,60 +277,166 @@ impl BillingRule {
         }
         let tz: chrono_tz::Tz = default_tz.parse().unwrap_or(chrono_tz::Asia::Shanghai);
         let local_now = chrono::Utc::now().with_timezone(&tz);
-        self.multiplier_at_local_time(local_now.time())
+        self.multiplier_at_local_datetime(local_now.time(), local_now.weekday())
+    }
+
+    /// 按给定本地时钟与星期匹配时段倍率
+    pub fn multiplier_at_local_datetime(
+        &self,
+        current_time: chrono::NaiveTime,
+        weekday: chrono::Weekday,
+    ) -> f64 {
+        let Some(config) = self.time_multiplier_config() else {
+            return 1.0;
+        };
+        if !config.enable_time_multipliers {
+            return 1.0;
+        }
+        resolve_time_multiplier(
+            &config.time_multipliers,
+            config.invert_time_multipliers,
+            config.invert_remainder_multiplier,
+            current_time,
+            weekday,
+        )
     }
 
     /// 按给定本地时钟（时分秒）匹配时段倍率；半开区间 `[start, end)`，支持跨天
-    fn multiplier_at_local_time(&self, current_time: chrono::NaiveTime) -> f64 {
-        if !self.time_multipliers_enabled() {
-            return 1.0;
-        }
-        if self.extended_config.is_empty() || self.extended_config == "{}" {
-            return 1.0;
-        }
-
-        let config: serde_json::Value = match serde_json::from_str(&self.extended_config) {
-            Ok(v) => v,
-            Err(_) => return 1.0,
-        };
-
-        let multipliers_val = match config.get("time_multipliers") {
-            Some(v) => v,
-            None => return 1.0,
-        };
-
-        let multipliers: Vec<TimeMultiplier> = match serde_json::from_value(multipliers_val.clone())
-        {
-            Ok(v) => v,
-            Err(_) => return 1.0,
-        };
-
-        if multipliers.is_empty() {
-            return 1.0;
-        }
-
-        for item in multipliers {
-            let start = chrono::NaiveTime::parse_from_str(&item.start, "%H:%M");
-            let end = chrono::NaiveTime::parse_from_str(&item.end, "%H:%M");
-            if let (Ok(start_t), Ok(end_t)) = (start, end) {
-                let matched = if start_t > end_t {
-                    // 跨天：如 22:00-06:00 → [22:00,24:00) ∪ [00:00,06:00)
-                    current_time >= start_t || current_time < end_t
-                } else {
-                    current_time >= start_t && current_time < end_t
-                };
-                if matched {
-                    return item.multiplier;
-                }
-            }
-        }
-
-        1.0
+    pub fn multiplier_at_local_time(&self, current_time: chrono::NaiveTime) -> f64 {
+        self.multiplier_at_local_datetime(current_time, chrono::Utc::now().weekday())
     }
 
     /// 将当前时刻倍率写入 `applied_multiplier`（请求开始锁定）
     pub fn lock_time_multiplier(&mut self, default_tz: &str) {
         self.applied_multiplier = self.get_current_multiplier(default_tz);
+    }
+}
+
+#[cfg(test)]
+mod time_multiplier_tests {
+    use super::*;
+    use chrono::{NaiveTime, Weekday};
+
+    fn at(h: u32, m: u32) -> NaiveTime {
+        NaiveTime::from_hms_opt(h, m, 0).unwrap()
+    }
+
+    fn tm(start: &str, end: &str, mul: f64, days: &[u8], all_day: bool) -> TimeMultiplier {
+        TimeMultiplier {
+            start: start.to_string(),
+            end: end.to_string(),
+            multiplier: mul,
+            days: days.to_vec(),
+            all_day,
+        }
+    }
+
+    #[test]
+    fn weekday_gates_window() {
+        let items = vec![tm("09:00", "12:00", 0.5, &[1], false)];
+        assert_eq!(
+            resolve_time_multiplier(&items, false, None, at(10, 0), Weekday::Mon),
+            0.5
+        );
+        assert_eq!(
+            resolve_time_multiplier(&items, false, None, at(10, 0), Weekday::Tue),
+            1.0
+        );
+    }
+
+    #[test]
+    fn empty_days_means_every_day() {
+        let items = vec![tm("09:00", "12:00", 0.5, &[], false)];
+        assert_eq!(
+            resolve_time_multiplier(&items, false, None, at(10, 0), Weekday::Sun),
+            0.5
+        );
+    }
+
+    #[test]
+    fn all_day_loses_to_narrower_window() {
+        let items = vec![
+            tm("09:00", "12:00", 0.5, &[1], false),
+            tm("", "", 0.7, &[1], true),
+        ];
+        assert_eq!(
+            resolve_time_multiplier(&items, false, None, at(10, 0), Weekday::Mon),
+            0.5
+        );
+        assert_eq!(
+            resolve_time_multiplier(&items, false, None, at(15, 0), Weekday::Mon),
+            0.7
+        );
+        assert_eq!(
+            resolve_time_multiplier(&items, false, None, at(10, 0), Weekday::Tue),
+            1.0
+        );
+    }
+
+    #[test]
+    fn overnight_window_belongs_to_start_day() {
+        let items = vec![tm("22:00", "02:00", 0.4, &[5], false)];
+        assert_eq!(
+            resolve_time_multiplier(&items, false, None, at(23, 0), Weekday::Fri),
+            0.4
+        );
+        assert_eq!(
+            resolve_time_multiplier(&items, false, None, at(1, 0), Weekday::Sat),
+            0.4
+        );
+        assert_eq!(
+            resolve_time_multiplier(&items, false, None, at(1, 0), Weekday::Fri),
+            1.0
+        );
+    }
+
+    #[test]
+    fn invert_window_and_remainder() {
+        let items = vec![tm("10:00", "12:00", 2.0, &[1], false)];
+        // 旧反向：窗口按 1.00，其余取倒数
+        assert_eq!(
+            resolve_time_multiplier(&items, true, None, at(11, 0), Weekday::Mon),
+            1.0
+        );
+        assert_eq!(
+            resolve_time_multiplier(&items, true, None, at(0, 0), Weekday::Mon),
+            0.5
+        );
+        // 显式剩余倍率：窗口用填写倍率，其余用剩余倍率
+        assert_eq!(
+            resolve_time_multiplier(&items, true, Some(0.8), at(11, 0), Weekday::Mon),
+            2.0
+        );
+        assert_eq!(
+            resolve_time_multiplier(&items, true, Some(0.8), at(0, 0), Weekday::Mon),
+            0.8
+        );
+    }
+
+    #[test]
+    fn remainder_without_invert_applies_outside_window() {
+        let items = vec![tm("09:00", "12:00", 0.5, &[], false)];
+        assert_eq!(
+            resolve_time_multiplier(&items, false, Some(0.9), at(15, 0), Weekday::Wed),
+            0.9
+        );
+    }
+
+    #[test]
+    fn days_json_defaults_and_parses() {
+        let m: TimeMultiplier = serde_json::from_value(serde_json::json!({
+            "start": "09:00", "end": "12:00", "multiplier": 0.5
+        }))
+        .unwrap();
+        assert!(m.days.is_empty());
+        assert!(!m.all_day);
+
+        let m: TimeMultiplier = serde_json::from_value(serde_json::json!({
+            "start": "", "end": "", "multiplier": 0.7, "days": [1, 3, 5], "all_day": true
+        }))
+        .unwrap();
+        assert_eq!(m.days, vec![1, 3, 5]);
+        assert!(m.all_day);
     }
 }
 

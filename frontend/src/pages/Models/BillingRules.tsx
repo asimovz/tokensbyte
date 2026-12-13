@@ -13,6 +13,21 @@ import { useTranslation } from 'react-i18next';
 import request from '../../utils/request';
 import useSettingsStore from '../../store/settings';
 import RateDisplay from './RateDisplay';
+import TimeMultiplierChart from './TimeMultiplierChart';
+import {
+  ALL_WEEKDAYS,
+  expandTimeMultiplierIntervals,
+  findOverlappingAllDayDays,
+  findOverlappingTimeMultipliers,
+  formatWeekdayRange,
+  hasExplicitRemainder,
+  invertRemainderFromExt,
+  isAllDayMultiplier,
+  isAllWeekdays,
+  migrateLegacyInvertItems,
+  normalizeWeekdays,
+  resolveTimeMultiplierAt,
+} from '../../utils/timeMultipliers';
 import { useThemeStore } from '../../store/theme';
 import { formDefaultFreeImageCount, resolveFreeImageCount } from '../../utils/billingFreeImages';
 import { nextCopyName } from '../../utils/copyName';
@@ -258,7 +273,64 @@ interface BillingRuleData {
   updated_at: string;
 }
 
-const RealTimeClock: React.FC<{ defaultTz: string }> = ({ defaultTz }) => {
+const WEEKDAY_CHIPS = [
+  { v: 1, l: '一' },
+  { v: 2, l: '二' },
+  { v: 3, l: '三' },
+  { v: 4, l: '四' },
+  { v: 5, l: '五' },
+  { v: 6, l: '六' },
+  { v: 7, l: '日' },
+];
+const WEEKDAY_FULL = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
+
+const WeekdayPicker: React.FC<{
+  value?: number[];
+  onChange?: (v: number[]) => void;
+}> = ({ value, onChange }) => {
+  const selected = normalizeWeekdays(value);
+  const toggle = (day: number) => {
+    const next = selected.includes(day)
+      ? selected.filter((d) => d !== day)
+      : [...selected, day].sort((a, b) => a - b);
+    if (next.length === 0) return;
+    onChange?.(next);
+  };
+  return (
+    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+      {WEEKDAY_CHIPS.map((chip) => {
+        const checked = selected.includes(chip.v);
+        return (
+          <Tag.CheckableTag
+            key={chip.v}
+            checked={checked}
+            onChange={() => toggle(chip.v)}
+            style={{
+              border: '1px solid',
+              borderColor: checked ? 'transparent' : 'var(--border-color, rgba(128,128,128,0.2))',
+              padding: '0 8px',
+              fontSize: 12,
+              lineHeight: '22px',
+              marginInlineEnd: 0,
+            }}
+          >
+            {chip.l}
+          </Tag.CheckableTag>
+        );
+      })}
+      <Button type="link" size="small" style={{ padding: '0 4px' }} onClick={() => onChange?.([...ALL_WEEKDAYS])}>每天</Button>
+      <Button type="link" size="small" style={{ padding: '0 4px' }} onClick={() => onChange?.([1, 2, 3, 4, 5])}>工作日</Button>
+      <Button type="link" size="small" style={{ padding: '0 4px' }} onClick={() => onChange?.([6, 7])}>周末</Button>
+    </div>
+  );
+};
+
+const RealTimeClock: React.FC<{
+  defaultTz: string;
+  enabled?: boolean;
+  items?: any[];
+  remainder?: number;
+}> = ({ defaultTz, enabled, items, remainder }) => {
   const [time, setTime] = useState(dayjs());
 
   useEffect(() => {
@@ -285,9 +357,16 @@ const RealTimeClock: React.FC<{ defaultTz: string }> = ({ defaultTz }) => {
     // Ignore invalid timezone
   }
 
+  const weekday = displayTime.day() === 0 ? 7 : displayTime.day();
+  const minutes = displayTime.hour() * 60 + displayTime.minute();
+  const currentRate = enabled
+    ? resolveTimeMultiplierAt(items, true, weekday, minutes, remainder)
+    : 1;
+
   return (
     <Text type="secondary" style={{ fontSize: 12 }}>
       当前管理后台系统时间: {displayTime.format('YYYY-MM-DD HH:mm:ss')} (UTC{offsetStr})
+      {enabled ? ` · 此刻 ${currentRate.toFixed(2)} 倍` : ''}
     </Text>
   );
 };
@@ -479,6 +558,8 @@ const BillingRules: React.FC = () => {
       pricing_tiers: [],
       extended_config: {
         enable_time_multipliers: false,
+        invert_time_multipliers: false,
+        invert_remainder_multiplier: 1,
         time_multipliers: [],
         web_search_rate: 0,
         cache_creation_5m_rate: 0,
@@ -577,7 +658,12 @@ const BillingRules: React.FC = () => {
         start: i.start ? dayjs(i.start, 'HH:mm') : null,
         end: i.end ? dayjs(i.end, 'HH:mm') : null,
         multiplier: i.multiplier ?? 1.0,
-      })).filter((i: any) => i.start && i.end);
+        days: normalizeWeekdays(i.days),
+        all_day: !!i.all_day,
+      })).filter((i: any) => i.all_day || (i.start && i.end));
+      if (ext.invert_time_multipliers && !hasExplicitRemainder(ext)) {
+        timeMultipliers = migrateLegacyInvertItems(timeMultipliers);
+      }
     }
 
     let sd2_resolutions: any[] = [];
@@ -647,6 +733,8 @@ const BillingRules: React.FC = () => {
       })(),
       extended_config: {
         enable_time_multipliers: !!ext.enable_time_multipliers,
+        invert_time_multipliers: !!ext.invert_time_multipliers,
+        invert_remainder_multiplier: invertRemainderFromExt(ext),
         time_multipliers: timeMultipliers,
         web_search_rate: ext.web_search_rate || 0,
         cache_creation_5m_rate: ext.cache_creation_5m_rate || 0,
@@ -703,12 +791,27 @@ const BillingRules: React.FC = () => {
 
       if (enableTimeMultipliers) {
         if (!timeMultipliers.length) {
-          message.error("已开启时间段价格倍率，请至少添加一个时段");
+          message.error("已开启时间段价格倍率，请至少添加一条时段或全天规则");
           return;
         }
-        const intervals: { start: number; end: number; index: number }[] = [];
+        const intervals: { start: number; end: number; day: number; index: number }[] = [];
         for (let i = 0; i < timeMultipliers.length; i++) {
           const item = timeMultipliers[i];
+          if (item.multiplier === undefined || item.multiplier === null || Number(item.multiplier) < 0) {
+            message.error(`第 ${i + 1} 个规则的倍率无效`);
+            return;
+          }
+
+          const days = normalizeWeekdays(item.days);
+          if (days.length === 0) {
+            message.error(`第 ${i + 1} 个规则请至少选择一个星期`);
+            return;
+          }
+
+          if (isAllDayMultiplier(item)) {
+            continue;
+          }
+
           if (!item.start || !item.end) {
             message.error("请完整填写所有时间段的起止时间");
             return;
@@ -721,33 +824,19 @@ const BillingRules: React.FC = () => {
             return;
           }
 
-          if (item.multiplier === undefined || item.multiplier === null || Number(item.multiplier) < 0) {
-            message.error(`第 ${i + 1} 个时间段的倍率无效`);
-            return;
-          }
-
-          if (startMin > endMin) {
-            // 跨天区间，拆分为 [start, 1440) 和 [0, end)
-            intervals.push({ start: startMin, end: 1440, index: i });
-            intervals.push({ start: 0, end: endMin, index: i });
-          } else {
-            intervals.push({ start: startMin, end: endMin, index: i });
-          }
+          intervals.push(...expandTimeMultiplierIntervals(startMin, endMin, days, i));
         }
 
-        // 两两进行重叠判断 (max(start) < min(end) 时重合)
-        for (let a = 0; a < intervals.length; a++) {
-          for (let b = a + 1; b < intervals.length; b++) {
-            const intA = intervals[a];
-            const intB = intervals[b];
-
-            if (intA.index === intB.index) continue;
-
-            if (Math.max(intA.start, intB.start) < Math.min(intA.end, intB.end)) {
-              message.error(`配置的时间段存在重叠，请修正（第 ${intA.index + 1} 组与第 ${intB.index + 1} 组）`);
-              return;
-            }
-          }
+        const overlap = findOverlappingTimeMultipliers(intervals);
+        if (overlap) {
+          const [intA, intB] = overlap;
+          message.error(`配置的时间段在${WEEKDAY_FULL[intA.day - 1]}存在重叠，请修正（第 ${intA.index + 1} 组与第 ${intB.index + 1} 组）`);
+          return;
+        }
+        const allDayOverlap = findOverlappingAllDayDays(timeMultipliers);
+        if (allDayOverlap) {
+          message.error(`${WEEKDAY_FULL[allDayOverlap.day - 1]}全天被第 ${allDayOverlap.a + 1} 组与第 ${allDayOverlap.b + 1} 组重复设置，请合并为一条`);
+          return;
         }
       }
       if (!RULES_WITH_PRICING_TIERS.has(values.billing_rule)) {
@@ -896,23 +985,43 @@ const BillingRules: React.FC = () => {
       }
 
       // 将时间段倍率配置序列化为 HH:mm 并写入 extConfig
+      const invertRemainderRaw = Number(form.getFieldValue(['extended_config', 'invert_remainder_multiplier']));
+      if (enableTimeMultipliers && (!Number.isFinite(invertRemainderRaw) || invertRemainderRaw < 0)) {
+        message.error('请填写未规划时段倍率');
+        return;
+      }
       if (enableTimeMultipliers) {
-        const formattedMultipliers = timeMultipliers.map((item: any) => ({
-          start: item.start.format("HH:mm"),
-          end: item.end.format("HH:mm"),
-          multiplier: item.multiplier ?? 1.0,
-        }));
+        const formattedMultipliers = timeMultipliers.map((item: any) => {
+          const days = normalizeWeekdays(item.days);
+          if (isAllDayMultiplier(item)) {
+            return {
+              all_day: true,
+              multiplier: item.multiplier ?? 1.0,
+              days,
+            };
+          }
+          return {
+            start: item.start.format("HH:mm"),
+            end: item.end.format("HH:mm"),
+            multiplier: item.multiplier ?? 1.0,
+            days,
+          };
+        });
         extConfig = {
           ...extConfig,
           enable_time_multipliers: true,
+          invert_time_multipliers: true,
+          invert_remainder_multiplier: invertRemainderRaw,
           time_multipliers: formattedMultipliers,
         };
       } else {
         extConfig = {
           ...extConfig,
           enable_time_multipliers: false,
+          invert_time_multipliers: false,
           time_multipliers: [],
         };
+        delete extConfig.invert_remainder_multiplier;
       }
 
       // 清除表单中不应提交的临时字段
@@ -2739,104 +2848,269 @@ const BillingRules: React.FC = () => {
               )}
 
 
-              {/* 全局时间段价格倍率设置 (峰谷价格) */}
-              <Form.Item noStyle dependencies={[['extended_config', 'enable_time_multipliers']]}>
+              {/* 按天规划时段倍率：上方默认价 × 当时倍率 */}
+              <Form.Item
+                noStyle
+                dependencies={[
+                  ['extended_config', 'enable_time_multipliers'],
+                  ['extended_config', 'invert_remainder_multiplier'],
+                  ['extended_config', 'time_multipliers'],
+                ]}
+              >
                 {({ getFieldValue }) => {
                   const enabled = getFieldValue(['extended_config', 'enable_time_multipliers']);
+                  const previewItems = getFieldValue(['extended_config', 'time_multipliers']) || [];
+                  const remainderRaw = Number(getFieldValue(['extended_config', 'invert_remainder_multiplier']));
+                  const remainder = Number.isFinite(remainderRaw) && remainderRaw >= 0
+                    ? remainderRaw
+                    : 1;
                   return (
                     <RuleContainer
                       isLight={_isLight}
-                      title="时间段价格倍率 (峰谷价格)"
+                      title="按天规划时段倍率"
                       extra={
                         <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-                          <RealTimeClock defaultTz={settings?.site?.default_timezone || 'Asia/Shanghai'} />
+                          <RealTimeClock
+                            defaultTz={settings?.site?.default_timezone || 'Asia/Shanghai'}
+                            enabled={enabled}
+                            items={previewItems}
+                            remainder={remainder}
+                          />
                           <Form.Item name={['extended_config', 'enable_time_multipliers']} valuePropName="checked" style={{ margin: 0 }}>
                             <Switch size="small" />
                           </Form.Item>
                         </div>
                       }
-                      description="开启后可按时间段（支持 01:00-06:00 等非重叠时段，也支持跨天时段）设置模型费率倍率。默认倍率 1.00，例如：闲时降价设为 0.50，高峰翻倍设为 2.00。按站点默认时区判定；倍率在请求开始时锁定，异步任务结算仍按开始时刻倍率，不会因跨峰谷变价。"
+                      description="上方填的是默认价格（倍率 1.00）。开启后按星期规划各时段倍率，该倍率即模型当前价（优先级最高）。实际结算 = 默认价 × 当时时段倍率 × 用户等级/模型折扣 × 渠道倍率。时段之间只取一档、不叠加。没写到的时段用「未规划」倍率。按站点时区、请求开始锁定。"
                     >
                       {enabled && (
-                        <Form.List name={['extended_config', 'time_multipliers']} initialValue={[]}>
-                          {(fields, { add, remove }) => (
-                            <>
-                              {fields.map(({ key, name: listName, ...restField }) => (
-                                <Row key={key} gutter={12} align="middle" style={{ marginBottom: 12 }}>
-                                  <Col span={9}>
-                                    <Form.Item
-                                      {...restField}
-                                      name={[listName, 'start']}
-                                      rules={[{ required: true, message: '选择开始时间' }]}
-                                      style={{ marginBottom: 0 }}
+                        <>
+                          <div style={{
+                            display: 'flex',
+                            alignItems: 'flex-start',
+                            justifyContent: 'space-between',
+                            gap: 16,
+                            marginBottom: 16,
+                            flexWrap: 'wrap',
+                          }}>
+                            <div style={{ flex: 1, minWidth: 240 }}>
+                              <Text style={{ fontSize: 13, fontWeight: 500 }}>未规划时段倍率</Text>
+                              <Text type="secondary" style={{ fontSize: 12, display: 'block', marginTop: 4, lineHeight: 1.5 }}>
+                                当天写过时段、但没落到任何一条时用此倍率。1.00 = 用上方默认价。例：09:00–12:00 填 1.00、未规划填 0.50 → 这三小时默认价，其余 5 折。
+                              </Text>
+                            </div>
+                            <Form.Item
+                              name={['extended_config', 'invert_remainder_multiplier']}
+                              style={{ margin: 0 }}
+                              rules={[{ required: true, message: '未规划倍率' }]}
+                            >
+                              <InputNumber
+                                min={0}
+                                precision={2}
+                                step={0.1}
+                                style={{ width: 148 }}
+                                addonBefore="未规划"
+                                addonAfter="倍"
+                              />
+                            </Form.Item>
+                          </div>
+                          <div style={{
+                            marginBottom: 16,
+                            padding: '10px 12px',
+                            borderRadius: 8,
+                            background: _isLight ? 'rgba(22,119,255,0.04)' : 'rgba(22,119,255,0.08)',
+                            fontSize: 12,
+                            lineHeight: 1.7,
+                            color: 'var(--text-secondary, #595959)',
+                          }}>
+                            <div style={{ fontWeight: 500, marginBottom: 2 }}>时段倍率（模型当前价，只取一档）</div>
+                            <div>1. 命中具体时段 → 用该时段填写倍率（例：09:00–12:00 的 1.00）</div>
+                            <div>2. 当天有全天规则 → 用全天倍率（例：周日全天 0.70）</div>
+                            <div>3. 当天已规划过时段、但此刻没命中 → 用「未规划」倍率</div>
+                            <div>4. 否则 1.00（上方默认价）。跨天时段在次日凌晨仍算第 1 档。</div>
+                            <div>结算再乘用户等级 / 模型折扣 / 渠道倍率；折扣限价不管控时段本身。</div>
+                          </div>
+                          <Form.List name={['extended_config', 'time_multipliers']} initialValue={[]}>
+                            {(fields, { add, remove }) => (
+                              <>
+                                {fields.map(({ key, name: listName, ...restField }) => {
+                                  const row = previewItems[listName] || {};
+                                  const allDay = isAllDayMultiplier(row);
+                                  const ratio = Number(row.multiplier);
+                                  const rowDays = normalizeWeekdays(row.days);
+                                  const sharesAllDay = rowDays.some((d) =>
+                                    (previewItems || []).some((item: any) =>
+                                      isAllDayMultiplier(item) && normalizeWeekdays(item.days).includes(d),
+                                    ),
+                                  );
+                                  const selectedRate = Number.isFinite(ratio) ? ratio : 1;
+                                  const restRate = remainder;
+                                  const daysLabel = isAllWeekdays(row.days)
+                                    ? '每天'
+                                    : formatWeekdayRange(row.days, WEEKDAY_CHIPS.map((c) => c.l), '每天');
+                                  return (
+                                    <div
+                                      key={key}
+                                      style={{
+                                        marginBottom: 12,
+                                        padding: '12px 12px 8px',
+                                        borderRadius: 8,
+                                        border: _isLight ? '1px solid #f0f0f0' : '1px solid #303030',
+                                      }}
                                     >
-                                      <TimePicker
-                                        placeholder="开始时间"
-                                        format="HH:mm"
-                                        style={{ width: '100%' }}
-                                        allowClear={false}
-                                      />
-                                    </Form.Item>
-                                  </Col>
-                                  <Col span={1} style={{ textAlign: 'center' }}>
-                                    <Text style={{ opacity: 0.5 }}>至</Text>
-                                  </Col>
-                                  <Col span={9}>
-                                    <Form.Item
-                                      {...restField}
-                                      name={[listName, 'end']}
-                                      rules={[{ required: true, message: '选择结束时间' }]}
-                                      style={{ marginBottom: 0 }}
-                                    >
-                                      <TimePicker
-                                        placeholder="结束时间"
-                                        format="HH:mm"
-                                        style={{ width: '100%' }}
-                                        allowClear={false}
-                                      />
-                                    </Form.Item>
-                                  </Col>
-                                  <Col span={4}>
-                                    <Form.Item
-                                      {...restField}
-                                      name={[listName, 'multiplier']}
-                                      rules={[{ required: true, message: '倍率' }]}
-                                      style={{ marginBottom: 0 }}
-                                      initialValue={1.0}
-                                    >
-                                      <InputNumber
-                                        placeholder="倍率"
-                                        min={0}
-                                        precision={2}
-                                        step={0.1}
-                                        style={{ width: '100%' }}
-                                        addonAfter="倍"
-                                      />
-                                    </Form.Item>
-                                  </Col>
-                                  <Col span={1} style={{ textAlign: 'right' }}>
-                                    <Button
-                                      type="text"
-                                      danger
-                                      icon={<DeleteOutlined />}
-                                      onClick={() => remove(listName)}
-                                      size="small"
-                                    />
-                                  </Col>
-                                </Row>
-                              ))}
-                              <Button
-                                type="dashed"
-                                onClick={() => add({ multiplier: 1.0 })}
-                                block
-                                icon={<PlusOutlined />}
-                                style={{ marginTop: fields.length > 0 ? 8 : 0 }}
-                              >
-                                添加时间段价格倍率
-                              </Button>
-                            </>
+                                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, marginBottom: 8 }}>
+                                        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                                          <Text style={{ fontSize: 13 }}>{allDay ? '全天' : '时段'}</Text>
+                                          <Form.Item
+                                            {...restField}
+                                            name={[listName, 'all_day']}
+                                            valuePropName="checked"
+                                            style={{ margin: 0 }}
+                                          >
+                                            <Switch size="small" checkedChildren="全天" unCheckedChildren="时段" />
+                                          </Form.Item>
+                                        </div>
+                                        <Button
+                                          type="text"
+                                          danger
+                                          icon={<DeleteOutlined />}
+                                          onClick={() => remove(listName)}
+                                          size="small"
+                                        />
+                                      </div>
+                                      {!allDay && (
+                                      <Row gutter={12} align="middle">
+                                        <Col xs={24} sm={8}>
+                                          <Form.Item
+                                            {...restField}
+                                            name={[listName, 'start']}
+                                            rules={allDay ? [] : [{ required: true, message: '选择开始时间' }]}
+                                            style={{ marginBottom: 8 }}
+                                          >
+                                            <TimePicker
+                                              placeholder="开始时间"
+                                              format="HH:mm"
+                                              style={{ width: '100%' }}
+                                              allowClear={false}
+                                            />
+                                          </Form.Item>
+                                        </Col>
+                                        <Col xs={0} sm={1} style={{ textAlign: 'center', marginBottom: 8 }}>
+                                          <Text style={{ opacity: 0.5 }}>至</Text>
+                                        </Col>
+                                        <Col xs={24} sm={8}>
+                                          <Form.Item
+                                            {...restField}
+                                            name={[listName, 'end']}
+                                            rules={allDay ? [] : [{ required: true, message: '选择结束时间' }]}
+                                            style={{ marginBottom: 8 }}
+                                          >
+                                            <TimePicker
+                                              placeholder="结束时间"
+                                              format="HH:mm"
+                                              style={{ width: '100%' }}
+                                              allowClear={false}
+                                            />
+                                          </Form.Item>
+                                        </Col>
+                                        <Col xs={24} sm={7}>
+                                          <Form.Item
+                                            {...restField}
+                                            name={[listName, 'multiplier']}
+                                            rules={[{ required: true, message: '倍率' }]}
+                                            style={{ marginBottom: 8 }}
+                                            initialValue={1.0}
+                                          >
+                                            <InputNumber
+                                              placeholder="倍率"
+                                              min={0}
+                                              precision={2}
+                                              step={0.1}
+                                              style={{ width: '100%' }}
+                                              addonAfter="倍"
+                                            />
+                                          </Form.Item>
+                                        </Col>
+                                      </Row>
+                                      )}
+                                      {allDay && (
+                                        <Row gutter={12} align="middle">
+                                          <Col xs={24} sm={10}>
+                                            <Form.Item
+                                              {...restField}
+                                              name={[listName, 'multiplier']}
+                                              rules={[{ required: true, message: '倍率' }]}
+                                              style={{ marginBottom: 8 }}
+                                              initialValue={0.6}
+                                            >
+                                              <InputNumber
+                                                placeholder="全天倍率"
+                                                min={0}
+                                                precision={2}
+                                                step={0.1}
+                                                style={{ width: '100%' }}
+                                                addonAfter="倍"
+                                              />
+                                            </Form.Item>
+                                          </Col>
+                                          <Col xs={24} sm={14} style={{ marginBottom: 8 }}>
+                                            <Text type="secondary" style={{ fontSize: 12 }}>勾选日 00:00–24:00 均按此倍率</Text>
+                                          </Col>
+                                        </Row>
+                                      )}
+                                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 4 }}>
+                                        <Text type="secondary" style={{ fontSize: 12, flexShrink: 0 }}>星期</Text>
+                                        <Form.Item
+                                          {...restField}
+                                          name={[listName, 'days']}
+                                          initialValue={[...ALL_WEEKDAYS]}
+                                          style={{ marginBottom: 0, flex: 1 }}
+                                        >
+                                          <WeekdayPicker />
+                                        </Form.Item>
+                                      </div>
+                                      <Text type="secondary" style={{ fontSize: 12 }}>
+                                        {allDay
+                                          ? `${daysLabel}全天 ${selectedRate.toFixed(2)} 倍；同日更细时段会覆盖，不相乘`
+                                          : `${daysLabel}：所选 ${selectedRate.toFixed(2)} 倍${sharesAllDay ? '（覆盖全天）' : `，未规划 ${restRate.toFixed(2)} 倍`}`}
+                                      </Text>
+                                    </div>
+                                  );
+                                })}
+                                <div style={{ display: 'flex', gap: 8, marginTop: fields.length > 0 ? 8 : 0 }}>
+                                  <Button
+                                    type="dashed"
+                                    onClick={() => add({ multiplier: 1.0, days: [...ALL_WEEKDAYS], all_day: false })}
+                                    block
+                                    icon={<PlusOutlined />}
+                                  >
+                                    添加时段
+                                  </Button>
+                                  <Button
+                                    type="dashed"
+                                    onClick={() => {
+                                      const used = new Set<number>();
+                                      (previewItems || []).forEach((item: any) => {
+                                        if (isAllDayMultiplier(item)) {
+                                          normalizeWeekdays(item.days).forEach((d) => used.add(d));
+                                        }
+                                      });
+                                      const nextDay = [6, 7, 1, 2, 3, 4, 5].find((d) => !used.has(d)) || 7;
+                                      add({ multiplier: nextDay === 7 ? 0.7 : 0.6, days: [nextDay], all_day: true });
+                                    }}
+                                    block
+                                    icon={<PlusOutlined />}
+                                  >
+                                    添加某天全天
+                                  </Button>
+                                </div>
+                              </>
+                            )}
+                          </Form.List>
+                          {previewItems.length > 0 && (
+                            <TimeMultiplierChart items={previewItems} invert remainder={remainder} isLight={_isLight} />
                           )}
-                        </Form.List>
+                        </>
                       )}
                     </RuleContainer>
                   );
