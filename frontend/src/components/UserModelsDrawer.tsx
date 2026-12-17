@@ -6,7 +6,7 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Alert, Button, Drawer, Empty, Input, Segmented, Spin, Table, Tag, Tooltip, Typography } from 'antd';
+import { Button, Drawer, Empty, Input, Segmented, Spin, Table, Tag, Typography } from 'antd';
 import { ReloadOutlined } from '@ant-design/icons';
 import request from '../utils/request';
 
@@ -247,21 +247,7 @@ const UserModelsDrawer: React.FC<Props> = ({ open, userId, userName, onClose }) 
             {statItem(summary.level_only, '本等级专属', LEVEL_COLOR)}
             {statItem(summary.open, '无需等级', OPEN_COLOR)}
             {statItem(summary.discounted, '配了用户模型折扣', '#389e0d')}
-            <Tooltip title="启用模型中，该等级没有任何启用渠道挂着它的数量，这些模型不在列表里">
-              <span>{statItem(summary.no_channel, '无渠道可挂', '#c7ccd2')}</span>
-            </Tooltip>
           </div>
-        )}
-        {resp && resp.unreachable_discounts.length > 0 && (
-          <Alert
-            type="warning"
-            showIcon
-            style={{ marginBottom: 12 }}
-            message="以下模型已配用户模型折扣，但该等级没有启用渠道挂着它们（配了也用不上）"
-            description={resp.unreachable_discounts
-              .map((d) => `${d.model_id || d.mid} ${d.discount ?? ''}`)
-              .join('、')}
-          />
         )}
         <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 12 }}>
           <Segmented

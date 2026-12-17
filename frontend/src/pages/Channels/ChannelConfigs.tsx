@@ -552,7 +552,7 @@ const ChannelConfigs: React.FC = () => {
           </div>
         }
       >
-        <Tag color="processing" style={{ margin: 0, padding: '0 6px', fontSize: 11, height: 20, lineHeight: '18px', borderRadius: 4, cursor: 'pointer' }}>{count} 个分组</Tag>
+        <Tag color="blue" style={{ margin: 0, padding: '0 6px', fontSize: 11, height: 20, lineHeight: '18px', borderRadius: 4, cursor: 'pointer' }}>{count} 个分组</Tag>
       </Popover>
     );
   };
