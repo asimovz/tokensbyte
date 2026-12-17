@@ -21,6 +21,9 @@ pub async fn list_channels(
     claims: Option<axum::Extension<crate::auth::Claims>>,
 ) -> AppResult<Json<ChannelListResponse>> {
     let is_admin = claims.as_ref().map_or(false, |c| c.0.role == "admin");
+    if !is_admin {
+        return Err(AppError::Forbidden("Admin access required".to_string()));
+    }
 
     let channels: Vec<Channel> = sqlx::query_as(&state.db.format_query(
         "SELECT * FROM channels ORDER BY status DESC, sort_order DESC, priority DESC, id DESC",
