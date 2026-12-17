@@ -66,6 +66,9 @@ pub struct ResolvedForward {
     /// 声明式请求体转换指令（config_json.body_transform）；在 target_type 构建完成后按序执行，
     /// 用于在不改代码的情况下适配字段名/结构/类型不一致的上游渠道；空=不转换
     pub body_transform: Vec<BodyTransformOp>,
+    /// 渠道分组附加的自定义上游请求头（channels.config.extra_headers）；
+    /// 在鉴权头之后追加，受保护键与含换行的名/值由后端跳过
+    pub extra_headers: Vec<(String, String)>,
 }
 
 /// body_transform 声明式请求体转换指令（对应 config_json.body_transform 数组元素）。
@@ -128,6 +131,7 @@ impl Default for ResolvedForward {
             res_base: HashMap::new(),
             res_scene: HashMap::new(),
             body_transform: Vec::new(),
+            extra_headers: Vec::new(),
         }
     }
 }
@@ -368,7 +372,11 @@ pub async fn resolve_forward_rule(
     // 5. 统一通过 parse_forward_config 解析 config_json → ResolvedForward
     //    新增字段只需修改 parse_forward_config，此处无需变动
     let config: serde_json::Value = serde_json::from_str(&rule.config_json).unwrap_or_default();
-    let resolved = parse_forward_config(&config, &openai_path, &rule.eid, Some(model.mid.clone()));
+    let mut resolved = parse_forward_config(&config, &openai_path, &rule.eid, Some(model.mid.clone()));
+    // 自定义请求头挂在渠道分组上（HA 子配只覆写 base_url/api_key，config 不变，天然继承）
+    if let Some(ch) = channel {
+        resolved.extra_headers = ch.extra_headers();
+    }
     tracing::info!(
         "[Forward] 命中规则 名称='{}' EID={}: 目标类型={} 上游路径={} 鉴权类型={} \
          素材转换={} 素材命名空间={} 轮询路径={:?} 素材审核={} \
@@ -424,10 +432,11 @@ pub fn refine_target_type(resolved: &mut ResolvedForward, base_url: &str) {
     }
 }
 
-/// 渠道分组选定的插件上游覆盖转发目标。
+/// 渠道分组选定的插件上游覆盖转发目标；同时统一挂上该分组的自定义请求头。
 /// ComfyUI：服务节点即渠道；工作流仅在渠道仍绑定时覆盖，否则保留模型转发规则。
 pub fn apply_channel_provider(resolved: &mut ResolvedForward, ch: &crate::models::Channel) {
     apply_comfyui_channel_config(resolved, &ch.provider_type, &ch.config);
+    resolved.extra_headers = ch.extra_headers();
 }
 
 pub(crate) fn parse_comfyui_server_ids(cfg: &serde_json::Value) -> Vec<i64> {
@@ -1585,6 +1594,48 @@ fn convert_web_search(
 
 // ── 鉴权 Header 构建 ──────────────────────────────────────────
 
+/// 受保护请求头键：允许渠道分组覆写会破坏鉴权或协议，命中即跳过
+fn is_protected_extra_header(name: &str) -> bool {
+    let n = name.trim().to_ascii_lowercase();
+    if n.starts_with("x-tc-") {
+        return true;
+    }
+    matches!(
+        n.as_str(),
+        "authorization"
+            | "x-api-key"
+            | "anthropic-version"
+            | "x-api-resource-id"
+            | "x-dashscope-async"
+            | "content-type"
+            | "content-length"
+            | "host"
+            | "cookie"
+    )
+}
+
+/// 把渠道分组的自定义请求头追加到鉴权头末尾。
+/// 跳过空名称、受保护键、名或值含 CR/LF 的条目（防 header 注入），并打 warn 留痕。
+fn append_extra_headers(headers: &mut Vec<(String, String)>, extra: &[(String, String)]) {
+    for (name, value) in extra {
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        if is_protected_extra_header(name) {
+            tracing::warn!("[Forward] 自定义请求头命中受保护键，已跳过 name='{}'", name);
+            continue;
+        }
+        if name.chars().any(|c| c == '\r' || c == '\n')
+            || value.chars().any(|c| c == '\r' || c == '\n')
+        {
+            tracing::warn!("[Forward] 自定义请求头含换行符，已跳过 name='{}'", name);
+            continue;
+        }
+        headers.push((name.to_string(), value.clone()));
+    }
+}
+
 /// 根据 auth_type 构建请求 Headers
 pub fn build_auth_headers(resolved: &ResolvedForward, api_key: &str, is_post: bool) -> Vec<(String, String)> {
     let mut headers = match resolved.auth_type.as_str() {
@@ -1615,6 +1666,7 @@ pub fn build_auth_headers(resolved: &ResolvedForward, api_key: &str, is_post: bo
     if resolved.target_type == "dashscope" && is_post {
         headers.push(("X-DashScope-Async".to_string(), "enable".to_string()));
     }
+    append_extra_headers(&mut headers, &resolved.extra_headers);
     headers
 }
 
@@ -1644,14 +1696,22 @@ pub fn apply_request_auth(
             for (k, v) in build_tencent_vod_headers(ak, sk, action, &signed_body) {
                 builder = builder.header(k, v);
             }
+            // 自定义头不参与 TC3 签名，签名头之后追加
+            let mut extra = Vec::new();
+            append_extra_headers(&mut extra, &resolved.extra_headers);
+            for (k, v) in extra {
+                builder = builder.header(k, v);
+            }
             builder.body(signed_body)
         }
         "jimeng_image" | "jimeng_video" => {
             let (ak, sk) = parse_jimeng_key(api_key);
             let signed_body = serde_json::to_string(upstream_body).unwrap_or_default();
-            for (k, v) in
-                build_jimeng_headers(ak, sk, "CVSync2AsyncSubmitTask", &signed_body, base_url)
-            {
+            let mut signed_headers =
+                build_jimeng_headers(ak, sk, "CVSync2AsyncSubmitTask", &signed_body, base_url);
+            // 自定义头不参与火山 V4 签名，签名头之后追加
+            append_extra_headers(&mut signed_headers, &resolved.extra_headers);
+            for (k, v) in signed_headers {
                 builder = builder.header(k, v);
             }
             builder.body(signed_body)
@@ -1811,6 +1871,8 @@ pub fn parse_forward_config(
         res_base: parse_res_str_map(config, "res_base"),
         res_scene: parse_res_str_map(config, "res_scene"),
         body_transform: parse_body_transform(config),
+        // 不来自转发规则：由 resolve_forward_rule 按选中渠道分组填入
+        extra_headers: Vec::new(),
     }
 }
 
@@ -4640,5 +4702,76 @@ mod volcengine_video_default_tests {
             &json!({"content": [], "execution_expires_after": 3600}),
         );
         assert_eq!(body["execution_expires_after"], json!(3600));
+    }
+}
+
+#[cfg(test)]
+mod extra_headers_tests {
+    use super::{append_extra_headers, build_auth_headers, is_protected_extra_header, ResolvedForward};
+
+    fn resolved_with(extra: Vec<(String, String)>) -> ResolvedForward {
+        ResolvedForward {
+            extra_headers: extra,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn custom_headers_appended_after_auth() {
+        let r = resolved_with(vec![("X-TFK-Video-Receipt".to_string(), "ark".to_string())]);
+        let headers = build_auth_headers(&r, "sk-test", true);
+        assert_eq!(
+            headers.last(),
+            Some(&("X-TFK-Video-Receipt".to_string(), "ark".to_string()))
+        );
+        assert_eq!(headers[0].0, "Authorization");
+    }
+
+    #[test]
+    fn protected_keys_are_skipped() {
+        for name in [
+            "Authorization",
+            "x-api-key",
+            "ANTHROPIC-VERSION",
+            "X-Api-Resource-Id",
+            "X-DashScope-Async",
+            "x-tc-action",
+            "Content-Type",
+            "Content-Length",
+            "Host",
+            "cookie",
+        ] {
+            assert!(is_protected_extra_header(name), "{} 应受保护", name);
+        }
+        let r = resolved_with(vec![
+            ("Authorization".to_string(), "Bearer evil".to_string()),
+            ("X-Ok".to_string(), "1".to_string()),
+        ]);
+        let headers = build_auth_headers(&r, "sk-test", true);
+        assert!(!headers.iter().any(|(_, v)| v == "Bearer evil"));
+        assert_eq!(headers.last().unwrap().0, "X-Ok");
+    }
+
+    #[test]
+    fn crlf_and_empty_names_are_skipped() {
+        let mut out = vec![("Authorization".to_string(), "Bearer sk".to_string())];
+        append_extra_headers(
+            &mut out,
+            &[
+                ("X-Inject".to_string(), "a\r\nX-Evil: 1".to_string()),
+                ("X-Bad\nName".to_string(), "v".to_string()),
+                ("".to_string(), "v".to_string()),
+                ("X-Good".to_string(), "v".to_string()),
+            ],
+        );
+        assert_eq!(out.len(), 2);
+        assert_eq!(out.last().unwrap().0, "X-Good");
+    }
+
+    #[test]
+    fn no_extra_config_keeps_headers_unchanged() {
+        let r = resolved_with(vec![]);
+        let headers = build_auth_headers(&r, "sk-test", false);
+        assert_eq!(headers, vec![("Authorization".to_string(), "Bearer sk-test".to_string())]);
     }
 }

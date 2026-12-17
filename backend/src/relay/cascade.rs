@@ -256,6 +256,7 @@ async fn cascade_mk_url(
         auth_type: mk.auth_type.to_string(),
         upstream_path: path.to_string(),
         poll_path: Some("/api/v1/tasks/${task_id}".to_string()),
+        extra_headers: mk.ch.extra_headers(),
         ..Default::default()
     };
     let url = forward::build_upstream_url(&mk.ch.base_url, &resolved, "", &mk.ch.api_key);

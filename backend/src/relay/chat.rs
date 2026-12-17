@@ -94,7 +94,7 @@ pub async fn chat_completions(
             router::resolve_model(&channel, model, db_model.as_ref(), None);
 
         // 3. 解析转发规则（复用 db_model 避免重查 models 表）
-        let resolved = match forward::resolve_forward_rule(
+        let mut resolved = match forward::resolve_forward_rule(
             &state,
             model,
             &resolved_cat,
@@ -121,6 +121,8 @@ pub async fn chat_completions(
                 )
             }
         };
+        // 挂载渠道分组的自定义请求头（规则命中与透传兜底两条路都覆盖）
+        forward::apply_channel_provider(&mut resolved, &channel);
 
         let target_type = resolved.target_type.clone();
         // 转发规则路径含 streamGenerateContent 时上游始终返回 SSE，强制走流式路径
@@ -707,7 +709,7 @@ pub async fn responses_create(
             router::resolve_model(&channel, model, db_model.as_ref(), None);
 
         // 解析转发规则：复用聊天类别，兜底使用 /v1/responses 路径
-        let resolved = match forward::resolve_forward_rule(
+        let mut resolved = match forward::resolve_forward_rule(
             &state,
             model,
             &resolved_cat,
@@ -727,6 +729,7 @@ pub async fn responses_create(
                 }
             }
         };
+        forward::apply_channel_provider(&mut resolved, &channel);
 
         let mut db_rule =
             proxy::get_model_billing_rule(&state, model, Some(&channel), db_model.as_ref()).await;

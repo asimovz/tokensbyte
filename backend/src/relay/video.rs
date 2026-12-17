@@ -305,7 +305,7 @@ pub async fn video_generations(
                 }
             };
 
-            let enhance_resolved = forward::resolve_forward_rule(
+            let mut enhance_resolved = forward::resolve_forward_rule(
                 &state,
                 volc_model_id,
                 "视频增强",
@@ -321,6 +321,7 @@ pub async fn video_generations(
                     Some(&volc_db_model),
                 )
             });
+            forward::apply_channel_provider(&mut enhance_resolved, &volc_channel);
             let (volc_final_model, _) =
                 router::resolve_model(&volc_channel, volc_model_id, Some(&volc_db_model), None);
 

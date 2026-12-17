@@ -123,6 +123,8 @@ pub async fn generic_relay(
             }
         };
         forward::refine_target_type(&mut resolved, &channel.base_url);
+        // 挂载渠道分组的自定义请求头（规则命中与透传兜底两条路都覆盖）
+        forward::apply_channel_provider(&mut resolved, &channel);
 
         // 模型映射：向量/排序无分辨率档，跳过 body 解析
         let (final_resolved_model, mapping_source) =

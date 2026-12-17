@@ -162,6 +162,8 @@ pub async fn audio_speech(
         };
         // 根据渠道 base_url 修正 target_type
         forward::refine_target_type(&mut resolved, &channel.base_url);
+        // 挂载渠道分组的自定义请求头（规则命中与透传兜底两条路都覆盖）
+        forward::apply_channel_provider(&mut resolved, &channel);
 
         // 模型映射：渠道内部映射 + 模型表别名映射
         let (final_resolved_model, mapping_source) =

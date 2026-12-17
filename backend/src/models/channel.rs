@@ -118,6 +118,25 @@ impl Channel {
         )
     }
 
+    /// 渠道分组配置的自定义请求头（channels.config.extra_headers，[名称, 值] 二元数组）。
+    /// 此处只做结构解析；受保护键 / 换行符校验在转发层 append_extra_headers 统一执行。
+    pub fn extra_headers(&self) -> Vec<(String, String)> {
+        let cfg: serde_json::Value = serde_json::from_str(&self.config).unwrap_or_default();
+        let Some(arr) = cfg.get("extra_headers").and_then(|v| v.as_array()) else {
+            return Vec::new();
+        };
+        arr.iter()
+            .filter_map(|p| p.as_array())
+            .filter(|p| p.len() == 2)
+            .filter_map(|p| {
+                Some((
+                    p[0].as_str()?.to_string(),
+                    p[1].as_str()?.to_string(),
+                ))
+            })
+            .collect()
+    }
+
     pub fn has_available_quota(&self, now_day: &str, now_week: &str, now_month: &str) -> bool {
         crate::models::channel_quota::has_available_quota(
             self.quota_limit,
@@ -338,6 +357,74 @@ pub struct ChannelCategoryRequest {
     pub name_en: Option<String>,
     pub sort_order: i32,
     pub is_active: i32,
+}
+
+#[cfg(test)]
+mod extra_headers_parse_tests {
+    use super::Channel;
+    use crate::time_system::DbTs;
+
+    fn channel_with_config(config: &str) -> Channel {
+        Channel {
+            id: 1,
+            name: "t".to_string(),
+            provider_type: "custom".to_string(),
+            base_url: String::new(),
+            api_key: String::new(),
+            models: "[]".to_string(),
+            model_mapping: "{}".to_string(),
+            user_groups: "[]".to_string(),
+            exclude_user_groups: "[]".to_string(),
+            group_aid: None,
+            preset_id: None,
+            category_id: None,
+            yid: None,
+            sort_order: 0,
+            priority: 0,
+            weight: 1,
+            status: 1,
+            balance: None,
+            max_rps: None,
+            quota_limit: -1.0,
+            quota_used: 0.0,
+            daily_quota_limit: 0.0,
+            daily_quota_used: 0.0,
+            weekly_quota_limit: 0.0,
+            weekly_quota_used: 0.0,
+            monthly_quota_limit: 0.0,
+            monthly_quota_used: 0.0,
+            last_reset_day: String::new(),
+            last_reset_week: String::new(),
+            last_reset_month: String::new(),
+            config: config.to_string(),
+            rate: 1.0,
+            created_at: DbTs::now(),
+            updated_at: DbTs::now(),
+        }
+    }
+
+    #[test]
+    fn parses_pair_array() {
+        let ch = channel_with_config(
+            r#"{"tos_storage_enabled":true,"extra_headers":[["X-TFK-Video-Receipt","ark"]]}"#,
+        );
+        assert_eq!(
+            ch.extra_headers(),
+            vec![("X-TFK-Video-Receipt".to_string(), "ark".to_string())]
+        );
+    }
+
+    #[test]
+    fn missing_or_malformed_yields_empty() {
+        assert!(channel_with_config("{}").extra_headers().is_empty());
+        assert!(channel_with_config("not json").extra_headers().is_empty());
+        assert!(channel_with_config(r#"{"extra_headers":[["only-one"]]}"#)
+            .extra_headers()
+            .is_empty());
+        assert!(channel_with_config(r#"{"extra_headers":{"a":"b"}}"#)
+            .extra_headers()
+            .is_empty());
+    }
 }
 
 /// 脱敏工具：保留前4后4字符，中间用 ****** 替代；短于8字符则全部隐藏

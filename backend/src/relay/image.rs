@@ -283,6 +283,8 @@ pub async fn image_generations(
         };
         // 根据渠道 base_url 修正 target_type（如 APIMart 需从 "openai" 覆盖为 "apimart"）
         forward::refine_target_type(&mut resolved, &channel.base_url);
+        // 挂载渠道分组的自定义请求头（规则命中与透传兜底两条路都覆盖）
+        forward::apply_channel_provider(&mut resolved, &channel);
 
         // 如果转发规则类型为 gpt, openai 或 apimart，上游路径直接与用户请求路径保持一致
         if resolved.target_type == "gpt"

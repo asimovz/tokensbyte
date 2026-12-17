@@ -915,6 +915,14 @@ const Channels: React.FC = () => {
       }
     }
 
+    // 自定义请求头：开关开 = config 带 extra_headers 键；保存时丢弃空名称行、名称 trim
+    const extraHeadersOn = Array.isArray(configObj.extra_headers);
+    const finalExtraHeaders = extraHeadersOn
+      ? (configObj.extra_headers as [string, string][])
+          .filter((p) => Array.isArray(p) && String(p[0] || '').trim() !== '')
+          .map((p) => [String(p[0]).trim(), String(p[1] ?? '')] as [string, string])
+      : undefined;
+
     const finalConfig = isHaGroup 
       ? {
           ...configObj,
@@ -922,10 +930,12 @@ const Channels: React.FC = () => {
           ...(finalSubChannelPolicy ? { sub_channel_policy: finalSubChannelPolicy } : { sub_channel_policy: undefined }),
           ...(finalHaModelMapping ? { ha_model_mapping: finalHaModelMapping } : { ha_model_mapping: undefined }),
           ...(finalResModelMapping ? { res_model_mapping: finalResModelMapping } : { res_model_mapping: undefined }),
+          ...(finalExtraHeaders ? { extra_headers: finalExtraHeaders } : {}),
         }
       : {
           tos_storage_enabled: configObj.tos_storage_enabled,
           tos_storage_days: configObj.tos_storage_days,
+          ...(finalExtraHeaders ? { extra_headers: finalExtraHeaders } : {}),
           // 画质增强凭证关联：通过凭证 ID 实时查询最新密钥，保证数据一致性
           ...(values.provider_type === 'volcengine' && configObj.volcengine_enhance_credential_id
             ? { volcengine_enhance_credential_id: configObj.volcengine_enhance_credential_id }
@@ -3097,6 +3107,76 @@ const Channels: React.FC = () => {
                             showIcon
                             style={{ fontSize: 12, padding: '6px 12px' }}
                             title="使用站点「系统设置 → 存储设置」中配置的 TOS 信息。请确保已正确配置。"
+                          />
+                        </div>
+                      )}
+
+                      {/* ─── 自定义请求头 ─── */}
+                      <Divider style={{ margin: '12px 0 8px' }}>自定义请求头</Divider>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+                        <div>
+                          <Text strong style={{ fontSize: 13 }}>向该分组的上游附加请求头</Text>
+                          <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 2 }}>
+                            仅影响平台发往上游的额外请求头；鉴权头仍由系统生成，不可在此覆盖
+                          </div>
+                        </div>
+                        <Switch
+                          checked={Array.isArray(configObj.extra_headers)}
+                          onChange={(v) => setConfigObj(
+                            v
+                              ? { ...configObj, extra_headers: [['', '']] }
+                              : { ...configObj, extra_headers: undefined },
+                          )}
+                        />
+                      </div>
+                      {Array.isArray(configObj.extra_headers) && (
+                        <div style={{ marginTop: 8 }}>
+                          {(configObj.extra_headers as [string, string][]).map((row, idx) => (
+                            <div key={idx} style={{ display: 'flex', gap: 8, marginBottom: 8, alignItems: 'center' }}>
+                              <Input
+                                placeholder="Header 名，如 X-TFK-Video-Receipt"
+                                value={row[0] || ''}
+                                onChange={(e) => {
+                                  const next = [...(configObj.extra_headers as [string, string][])];
+                                  next[idx] = [e.target.value, next[idx]?.[1] || ''];
+                                  setConfigObj({ ...configObj, extra_headers: next });
+                                }}
+                              />
+                              <Input
+                                placeholder="Header 值，如 ark"
+                                value={row[1] || ''}
+                                onChange={(e) => {
+                                  const next = [...(configObj.extra_headers as [string, string][])];
+                                  next[idx] = [next[idx]?.[0] || '', e.target.value];
+                                  setConfigObj({ ...configObj, extra_headers: next });
+                                }}
+                              />
+                              <Button
+                                type="text"
+                                danger
+                                icon={<DeleteOutlined />}
+                                onClick={() => {
+                                  const next = (configObj.extra_headers as [string, string][]).filter((_, i) => i !== idx);
+                                  setConfigObj({ ...configObj, extra_headers: next });
+                                }}
+                              />
+                            </div>
+                          ))}
+                          <Button
+                            type="link"
+                            style={{ padding: 0 }}
+                            onClick={() => setConfigObj({
+                              ...configObj,
+                              extra_headers: [...(configObj.extra_headers as [string, string][]), ['', '']],
+                            })}
+                          >
+                            + 添加请求头
+                          </Button>
+                          <Alert
+                            type="info"
+                            showIcon
+                            style={{ fontSize: 12, padding: '6px 12px', marginTop: 8 }}
+                            title="受保护、不可配置的键：Authorization、x-api-key、anthropic-version、X-Api-Resource-Id、X-DashScope-Async、x-tc-*、Content-Type、Content-Length、Host；后端命中即跳过。空名称的行保存时自动丢弃。"
                           />
                         </div>
                       )}
