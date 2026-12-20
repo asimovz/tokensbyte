@@ -5,6 +5,7 @@
  * @license        MIT (https://www.tokensbyte.ai/)
  */
 
+use axum::http::HeaderMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -54,6 +55,10 @@ pub struct ExtractedFeatures {
     pub cache_creation_5m: Option<i32>,
     /// 显式缓存创建 1h 档 Token 数
     pub cache_creation_1h: Option<i32>,
+    /// 缓存写入 5m 档 Token 数（Kimi 等：body 只有合并值，TTL 明细来自响应头）
+    pub cache_write_5m: Option<i32>,
+    /// 缓存写入 1h 档 Token 数
+    pub cache_write_1h: Option<i32>,
     /// 请求体 `cache_control.ttl` 声明的档位（"5m"/"1h"）；混用多档按 5m
     pub cache_ttl_declared: Option<String>,
 }
@@ -649,6 +654,8 @@ pub fn extract_request_features(body: &Value) -> ExtractedFeatures {
         video_gen_seconds,
         cache_creation_5m: None,
         cache_creation_1h: None,
+        cache_write_5m: None,
+        cache_write_1h: None,
         cache_ttl_declared: scan_cache_ttl(body),
     }
 }
@@ -676,6 +683,8 @@ impl ExtractedFeatures {
         set_opt_if_none(&mut self.cache_ttl_declared, other.cache_ttl_declared);
         set_opt_if_none(&mut self.cache_creation_5m, other.cache_creation_5m);
         set_opt_if_none(&mut self.cache_creation_1h, other.cache_creation_1h);
+        set_opt_if_none(&mut self.cache_write_5m, other.cache_write_5m);
+        set_opt_if_none(&mut self.cache_write_1h, other.cache_write_1h);
     }
 
     /// 轮询结算：叠加终态响应特征，并应用厂商覆盖（顺序与历史一致，不可打乱）
@@ -1001,6 +1010,12 @@ pub fn enrich_features_from_usage(features: &mut ExtractedFeatures, usage: &Usag
     if usage.cache_creation_1h > 0 {
         features.cache_creation_1h = Some(usage.cache_creation_1h);
     }
+    if usage.cache_write_5m > 0 {
+        features.cache_write_5m = Some(usage.cache_write_5m);
+    }
+    if usage.cache_write_1h > 0 {
+        features.cache_write_1h = Some(usage.cache_write_1h);
+    }
     if usage.web_search > 0 {
         features.web_search = Some(usage.web_search);
     }
@@ -1156,6 +1171,41 @@ pub fn parse_usage(response: &str) -> UsageTokens {
         u.total = u.prompt + u.completion;
     }
 
+    u
+}
+
+/// Kimi/Moonshot：Chat Completions / Responses 的响应体只有合并写量，
+/// TTL 明细只在响应头里给（全部命中无写入时为 0）。
+pub const CACHE_WRITE_HEADER_5M: &str = "msh-usage-cache-write-tokens-5m";
+pub const CACHE_WRITE_HEADER_1H: &str = "msh-usage-cache-write-tokens-1h";
+
+fn header_i32(headers: &HeaderMap, name: &str) -> i32 {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<i32>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(0)
+}
+
+/// 用响应头里的 5m/1h 写量补 TTL 明细；缺头/0/非法值不覆盖，行为与纯 body 解析一致。
+/// 明细之和大于合并写量时同步抬高 cache_write，保证后续 split_by_ttl 不截断。
+pub fn apply_cache_write_ttl_headers(u: &mut UsageTokens, headers: &HeaderMap) {
+    let w5 = header_i32(headers, CACHE_WRITE_HEADER_5M);
+    let w1 = header_i32(headers, CACHE_WRITE_HEADER_1H);
+    if w5 == 0 && w1 == 0 {
+        return;
+    }
+    assign_max(&mut u.cache_write_5m, w5);
+    assign_max(&mut u.cache_write_1h, w1);
+    assign_max(&mut u.cache_write, u.cache_write_5m + u.cache_write_1h);
+}
+
+pub fn parse_usage_with_headers(response: &str, headers: Option<&HeaderMap>) -> UsageTokens {
+    let mut u = parse_usage(response);
+    if let Some(h) = headers {
+        apply_cache_write_ttl_headers(&mut u, h);
+    }
     u
 }
 
@@ -1544,4 +1594,85 @@ pub fn parse_pixel_resolution(size: &str) -> Option<String> {
     } else {
         "4k".to_string() // >2048 统一归为 4k
     })
+}
+
+#[cfg(test)]
+mod cache_write_header_tests {
+    use super::*;
+
+    fn hdrs(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for (k, v) in pairs {
+            h.insert(
+                axum::http::header::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                axum::http::HeaderValue::from_str(v).unwrap(),
+            );
+        }
+        h
+    }
+
+    fn chat_body() -> &'static str {
+        r#"{"usage":{"prompt_tokens":3981,"completion_tokens":598,"prompt_tokens_details":{"cached_tokens":3840,"cache_write_tokens":1000}}}"#
+    }
+
+    #[test]
+    fn headers_split_1h_write() {
+        let h = hdrs(&[
+            (CACHE_WRITE_HEADER_5M, "200"),
+            (CACHE_WRITE_HEADER_1H, "800"),
+        ]);
+        let u = parse_usage_with_headers(chat_body(), Some(&h));
+        assert_eq!(u.cache_write, 1000);
+        assert_eq!(u.cache_write_5m, 200);
+        assert_eq!(u.cache_write_1h, 800);
+        let mut f = ExtractedFeatures::default();
+        enrich_features_from_usage(&mut f, &u);
+        assert_eq!(f.cache_write_5m, Some(200));
+        assert_eq!(f.cache_write_1h, Some(800));
+    }
+
+    #[test]
+    fn headers_only_1h_keeps_merged_total() {
+        let h = hdrs(&[
+            (CACHE_WRITE_HEADER_5M, "0"),
+            (CACHE_WRITE_HEADER_1H, "800"),
+        ]);
+        let u = parse_usage_with_headers(chat_body(), Some(&h));
+        assert_eq!(u.cache_write, 1000);
+        assert_eq!(u.cache_write_5m, 0);
+        assert_eq!(u.cache_write_1h, 800);
+    }
+
+    #[test]
+    fn header_sum_raises_merged_write() {
+        let h = hdrs(&[
+            (CACHE_WRITE_HEADER_5M, "500"),
+            (CACHE_WRITE_HEADER_1H, "1500"),
+        ]);
+        let u = parse_usage_with_headers(chat_body(), Some(&h));
+        assert_eq!(u.cache_write, 2000);
+    }
+
+    #[test]
+    fn missing_or_invalid_headers_are_noop() {
+        let h = hdrs(&[
+            (CACHE_WRITE_HEADER_5M, "abc"),
+            (CACHE_WRITE_HEADER_1H, " 0 "),
+        ]);
+        let u = parse_usage_with_headers(chat_body(), Some(&h));
+        assert_eq!(u.cache_write, 1000);
+        assert_eq!(u.cache_write_5m, 0);
+        assert_eq!(u.cache_write_1h, 0);
+        let u2 = parse_usage_with_headers(chat_body(), None);
+        assert_eq!(u2.cache_write, 1000);
+        assert_eq!(u2.cache_write_1h, 0);
+    }
+
+    #[test]
+    fn header_lookup_is_case_insensitive() {
+        let h = hdrs(&[("Msh-Usage-Cache-Write-Tokens-1H", " 700 ")]);
+        let u = parse_usage_with_headers(chat_body(), Some(&h));
+        assert_eq!(u.cache_write_1h, 700);
+        assert_eq!(u.cache_write, 1000);
+    }
 }

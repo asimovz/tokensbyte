@@ -1039,6 +1039,9 @@ pub struct BillRecord<'a> {
     pub db_model: Option<&'a crate::models::Model>,
     /// 请求开始已锁定的峰谷倍率；`None` 时由本函数按当前规则快照写入 billing_features
     pub time_multiplier: Option<f64>,
+    /// 响应头给出的缓存写入 TTL 明细（Kimi Msh-*）；仅审计快照，计价已由 usage 完成
+    pub cache_write_5m: Option<i32>,
+    pub cache_write_1h: Option<i32>,
 }
 
 /// 计费记录统一入口
@@ -1074,6 +1077,8 @@ pub async fn record_and_bill_inner(p: BillRecord<'_>) {
         plugin_tag,
         db_model,
         time_multiplier: bill_time_multiplier,
+        cache_write_5m,
+        cache_write_1h,
     } = p;
 
     // ── 零输出不计费守卫（需求二，2026-11-03，已获授权改动本函数体）──
@@ -1154,6 +1159,20 @@ pub async fn record_and_bill_inner(p: BillRecord<'_>) {
                 feat.get_or_insert_with(Default::default),
                 &usage,
             );
+        }
+        // 响应头 TTL 明细（Kimi Msh-*）：body 只有合并写量，快照补两档写量便于对账
+        if let Some(ref mut f) = feat {
+            if let Some(v) = cache_write_5m.filter(|v| *v > 0) {
+                f.cache_write_5m = Some(v);
+            }
+            if let Some(v) = cache_write_1h.filter(|v| *v > 0) {
+                f.cache_write_1h = Some(v);
+            }
+        } else if cache_write_5m.unwrap_or(0) > 0 || cache_write_1h.unwrap_or(0) > 0 {
+            let mut f = crate::relay::usage_extractor::ExtractedFeatures::default();
+            f.cache_write_5m = cache_write_5m.filter(|v| *v > 0);
+            f.cache_write_1h = cache_write_1h.filter(|v| *v > 0);
+            feat = Some(f);
         }
         // 级联：从 plugin_tag.cascade 补 version/resolution 到计费特征（不改用户入参）
         if let Some(tag) = plugin_tag {
@@ -1842,6 +1861,8 @@ pub async fn record_zero_cost_fail(p: ZeroCostUpstreamFail<'_>) -> (u16, String)
         plugin_tag: None,
         db_model: p.db_model,
         time_multiplier: None,
+        cache_write_5m: None,
+        cache_write_1h: None,
     })
     .await;
     (status_code, client_owned)

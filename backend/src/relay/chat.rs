@@ -540,10 +540,15 @@ pub async fn chat_completions(
                 break;
             }
 
-            let usage_tokens = usage_extractor::parse_usage(&response_content_str);
+            let usage_tokens = usage_extractor::parse_usage_with_headers(
+                &response_content_str,
+                Some(&upstream_hdrs),
+            );
             let prompt_tokens = usage_tokens.prompt;
             let completion_tokens = usage_tokens.completion;
             let cached_tokens = usage_tokens.cached;
+            let (cache_write_5m, cache_write_1h) =
+                (usage_tokens.cache_write_5m, usage_tokens.cache_write_1h);
 
             let mut features = usage_extractor::extract_request_features(&body);
             usage_extractor::enrich_features_from_usage(&mut features, &usage_tokens);
@@ -628,6 +633,8 @@ pub async fn chat_completions(
                         plugin_tag: None,
                         db_model: dm.as_ref(),
                         time_multiplier: locked_tm,
+                        cache_write_5m: Some(cache_write_5m).filter(|v| *v > 0),
+                        cache_write_1h: Some(cache_write_1h).filter(|v| *v > 0),
                     })
                     .await;
                 });
@@ -953,10 +960,15 @@ pub async fn responses_create(
                         );
                     }
 
-                    let usage_tokens = usage_extractor::parse_usage(&response_content_str);
+                    let usage_tokens = usage_extractor::parse_usage_with_headers(
+                        &response_content_str,
+                        Some(&upstream_hdrs),
+                    );
                     let prompt_tokens = usage_tokens.prompt;
                     let completion_tokens = usage_tokens.completion;
                     let cached_tokens = usage_tokens.cached;
+                    let (cache_write_5m, cache_write_1h) =
+                        (usage_tokens.cache_write_5m, usage_tokens.cache_write_1h);
 
                     let pre_deduct_gift = proxy::pre_deduct_or_intercept(
                         &state,
@@ -1024,6 +1036,8 @@ pub async fn responses_create(
                         plugin_tag: None,
                         db_model: db_model.as_ref(),
                         time_multiplier: db_rule.as_ref().map(|r| r.applied_multiplier),
+                        cache_write_5m: Some(cache_write_5m).filter(|v| *v > 0),
+                        cache_write_1h: Some(cache_write_1h).filter(|v| *v > 0),
                     })
                     .await;
 

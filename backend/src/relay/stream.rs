@@ -90,6 +90,8 @@ async fn settle_after_stream(
         plugin_tag: None,
         db_model,
         time_multiplier: db_rule.as_ref().map(|r| r.applied_multiplier),
+        cache_write_5m: Some(usage.cache_write_5m).filter(|v| *v > 0),
+        cache_write_1h: Some(usage.cache_write_1h).filter(|v| *v > 0),
     })
     .await;
 }
@@ -118,6 +120,7 @@ pub async fn handle_chat_stream(
     mut db_rule: Option<BillingRule>,
 ) -> impl IntoResponse {
     let upstream_hdrs = response.headers().clone();
+    let billing_hdrs = upstream_hdrs.clone();
     let (tx, rx) = mpsc::channel(100);
     let mut upstream_stream = response.bytes_stream();
 
@@ -188,7 +191,10 @@ pub async fn handle_chat_stream(
             ..Default::default()
         };
         if !raw_response_text.is_empty() {
-            let actual = crate::relay::usage_extractor::parse_usage(&raw_response_text);
+            let actual = crate::relay::usage_extractor::parse_usage_with_headers(
+                &raw_response_text,
+                Some(&billing_hdrs),
+            );
             if actual.prompt > 0 || actual.completion > 0 {
                 cost_usage = actual;
             }
@@ -257,6 +263,7 @@ pub async fn handle_responses_stream(
     mut db_rule: Option<BillingRule>,
 ) -> impl IntoResponse {
     let upstream_hdrs = response.headers().clone();
+    let billing_hdrs = upstream_hdrs.clone();
     let (tx, rx) = mpsc::channel(100);
     let mut upstream_stream = response.bytes_stream();
 
@@ -285,7 +292,10 @@ pub async fn handle_responses_stream(
         // 流结束后提取 usage 计费（parse_usage 已兼容 input_tokens/output_tokens 与 cache_write）
         let mut actual_usage = crate::relay::usage_extractor::UsageTokens::default();
         if !raw_response_text.is_empty() {
-            actual_usage = crate::relay::usage_extractor::parse_usage(&raw_response_text);
+            actual_usage = crate::relay::usage_extractor::parse_usage_with_headers(
+                &raw_response_text,
+                Some(&billing_hdrs),
+            );
         }
 
         // 避免空计费

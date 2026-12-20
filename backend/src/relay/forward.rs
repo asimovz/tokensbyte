@@ -10,6 +10,7 @@
 //! 自动决定：上游 URL 路径 / 请求体格式 / 鉴权方式。
 
 use super::url_utils::join_url;
+use crate::error::{AppError, AppResult};
 use crate::AppState;
 use std::collections::HashMap;
 
@@ -2632,9 +2633,10 @@ fn build_content_array(body: &serde_json::Value) -> serde_json::Value {
         // ── Level 1 & 2：从 prompt + images/videos/audios 构建 content ──
         let mut parts: Vec<serde_json::Value> = Vec::new();
 
-        // 文本 prompt
-        let prompt = body["prompt"].as_str().unwrap_or("Generate content");
-        parts.push(serde_json::json!({"type": "text", "text": prompt}));
+        // 文本 prompt：提示词必填，不再由平台补默认提示词（由校验函数统一拦截）
+        if let Some(prompt) = body["prompt"].as_str().filter(|s| !s.trim().is_empty()) {
+            parts.push(serde_json::json!({"type": "text", "text": prompt}));
+        }
 
         // 图片：collect_media_values 统一收集；按数量推断 role
         // 1 张 → first_frame，2 张 → first_frame + last_frame，3+ 张 → reference_image
@@ -2718,6 +2720,53 @@ fn build_volcengine_content_body(model: &str, body: &serde_json::Value) -> serde
     }
 
     result
+}
+
+/// 火山方舟视频必填校验（官方契约 + 平台规则）：
+/// - 文生视频（无任何媒体项）提示词必填；有图/视频/音频时文本可省略
+/// - 时长必填：duration 必须显式传入（取值范围仍交由上游按模型校验）
+pub fn validate_volcengine_video_required_fields(
+    resolved: &ResolvedForward,
+    upstream_body: &serde_json::Value,
+) -> AppResult<()> {
+    if resolved.target_type != "volcengine" {
+        return Ok(());
+    }
+    let content = upstream_body.get("content").and_then(|v| v.as_array());
+    let has_text = content.is_some_and(|arr| {
+        arr.iter().any(|item| {
+            item.get("type").and_then(|v| v.as_str()) == Some("text")
+                && item
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| !s.trim().is_empty())
+        })
+    });
+    let has_media = content.is_some_and(|arr| {
+        arr.iter().any(|item| {
+            let media_url = match item.get("type").and_then(|v| v.as_str()) {
+                Some("image_url") => item.get("image_url"),
+                Some("video_url") => item.get("video_url"),
+                Some("audio_url") => item.get("audio_url"),
+                _ => None,
+            };
+            media_url
+                .and_then(|m| m.get("url"))
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty())
+        })
+    });
+    if !has_text && !has_media {
+        return Err(AppError::BadRequest(
+            "提示词必填：文生视频请传 prompt；有图片/视频/音频输入时可在 content 中提供媒体项".to_string(),
+        ));
+    }
+    if upstream_body.get("duration").is_none() {
+        return Err(AppError::BadRequest(
+            "时长必填：请传 duration（秒）".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 // ── MiniMax V2 视频请求体构建器 ─────────────────────────────────
@@ -4702,6 +4751,80 @@ mod volcengine_video_default_tests {
             &json!({"content": [], "execution_expires_after": 3600}),
         );
         assert_eq!(body["execution_expires_after"], json!(3600));
+    }
+}
+
+#[cfg(test)]
+mod volcengine_video_required_tests {
+    use super::{
+        build_volcengine_content_body, validate_volcengine_video_required_fields, ResolvedForward,
+    };
+    use serde_json::json;
+
+    fn volcengine() -> ResolvedForward {
+        ResolvedForward {
+            target_type: "volcengine".to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn missing_prompt_is_rejected() {
+        let body = build_volcengine_content_body("m", &json!({"duration": 5}));
+        assert_eq!(body["content"], json!([]));
+        let err = validate_volcengine_video_required_fields(&volcengine(), &body).unwrap_err();
+        assert!(err.to_string().contains("提示词必填"));
+    }
+
+    #[test]
+    fn media_only_without_text_accepted() {
+        let body = build_volcengine_content_body(
+            "m",
+            &json!({"duration": 5, "images": ["https://example.com/a.png"]}),
+        );
+        assert_eq!(body["content"][0]["type"], json!("image_url"));
+        assert!(validate_volcengine_video_required_fields(&volcengine(), &body).is_ok());
+    }
+
+    #[test]
+    fn duration_still_required_for_media_only() {
+        let body = build_volcengine_content_body(
+            "m",
+            &json!({"images": ["https://example.com/a.png"]}),
+        );
+        let err = validate_volcengine_video_required_fields(&volcengine(), &body).unwrap_err();
+        assert!(err.to_string().contains("时长必填"));
+    }
+
+    #[test]
+    fn missing_duration_is_rejected() {
+        let body = build_volcengine_content_body("m", &json!({"prompt": "a cat"}));
+        let err = validate_volcengine_video_required_fields(&volcengine(), &body).unwrap_err();
+        assert!(err.to_string().contains("时长必填"));
+    }
+
+    #[test]
+    fn prompt_and_duration_accepted() {
+        let body = build_volcengine_content_body("m", &json!({"prompt": "a cat", "duration": 5}));
+        assert!(validate_volcengine_video_required_fields(&volcengine(), &body).is_ok());
+    }
+
+    #[test]
+    fn content_passthrough_with_text_accepted() {
+        let body = build_volcengine_content_body(
+            "m",
+            &json!({"duration": -1, "content": [{"type": "text", "text": "hi"}]}),
+        );
+        assert!(validate_volcengine_video_required_fields(&volcengine(), &body).is_ok());
+    }
+
+    #[test]
+    fn other_targets_are_not_checked() {
+        assert!(validate_volcengine_video_required_fields(
+            &ResolvedForward::default(),
+            &json!({})
+        )
+        .is_ok());
     }
 }
 

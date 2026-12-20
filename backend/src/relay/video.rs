@@ -226,6 +226,9 @@ pub async fn video_generations(
         )
         .await;
 
+        // 火山方舟 Seedance：文生视频提示词必填、时长必填，缺省直接 400（不发上游、不扣费）
+        forward::validate_volcengine_video_required_fields(&resolved, &upstream_body)?;
+
         // 通用视频模型分辨率校验（有分辨率计费配置且未开启时拦截，非分辨率计费全放行）
         if !resolved.is_cascade {
             if let Some(res_str) = body
@@ -860,6 +863,8 @@ pub async fn video_generations(
                     plugin_tag: plugin_tag.as_deref(),
                     db_model: dm.as_ref(),
                     time_multiplier: db_rule.as_ref().map(|r| r.applied_multiplier),
+                    cache_write_5m: None,
+                    cache_write_1h: None,
                 })
                 .await;
 

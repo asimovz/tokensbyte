@@ -298,7 +298,7 @@ pub async fn generic_relay(
                 .await?;
 
                 // 提取 usage tokens
-                let mut usage = usage_extractor::parse_usage(&resp_text);
+                let mut usage = usage_extractor::parse_usage_with_headers(&resp_text, Some(&upstream_hdrs));
                 // 差额修正：部分 rerank 模型（如阿里 qwen3-vl-rerank）返回的 total_tokens 大于 input_tokens，
                 // 或部分模型仅返回 total_tokens。为确保以 total_tokens 作为总消耗准确计费，
                 // 当 total 大于 prompt、completion 与 image_tokens 之和时，将差额统一补入 prompt 用量中。
@@ -352,6 +352,8 @@ pub async fn generic_relay(
                     plugin_tag: None,
                     db_model: db_model.as_ref(),
                     time_multiplier: db_rule.as_ref().map(|r| r.applied_multiplier),
+                    cache_write_5m: Some(usage.cache_write_5m).filter(|v| *v > 0),
+                    cache_write_1h: Some(usage.cache_write_1h).filter(|v| *v > 0),
                 })
                 .await;
 

@@ -739,6 +739,8 @@ pub async fn image_generations(
                             plugin_tag: None,
                             db_model: db_model.as_ref(),
                             time_multiplier: db_rule.as_ref().map(|r| r.applied_multiplier),
+                            cache_write_5m: None,
+                            cache_write_1h: None,
                         })
                         .await;
 
@@ -872,6 +874,8 @@ pub async fn image_generations(
                             plugin_tag: None,
                             db_model: db_model.as_ref(),
                             time_multiplier: db_rule.as_ref().map(|r| r.applied_multiplier),
+                            cache_write_5m: None,
+                            cache_write_1h: None,
                         })
                         .await;
 
