@@ -227,7 +227,11 @@ pub async fn video_generations(
         .await;
 
         // 火山方舟 Seedance：文生视频提示词必填、时长必填，缺省直接 400（不发上游、不扣费）
-        forward::validate_volcengine_video_required_fields(&resolved, &upstream_body)?;
+        if let Err(err) = forward::validate_volcengine_video_required_fields(&resolved, &upstream_body) {
+            // 重试校验失败也需要结案首轮账本，并保留原有的客户端 400。
+            ha.on_access_err(err);
+            break;
+        }
 
         // 通用视频模型分辨率校验（有分辨率计费配置且未开启时拦截，非分辨率计费全放行）
         if !resolved.is_cascade {
