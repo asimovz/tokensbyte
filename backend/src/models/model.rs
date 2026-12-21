@@ -130,6 +130,137 @@ struct TimeMultiplierConfig {
     time_multipliers: Vec<TimeMultiplier>,
 }
 
+pub const TIME_MULTIPLIER_SCHEMA_KEY: &str = "time_multiplier_schema_version";
+
+pub fn has_weekly_time_multiplier_schema(config: &serde_json::Value) -> bool {
+    config.get(TIME_MULTIPLIER_SCHEMA_KEY).and_then(|v| v.as_u64()) == Some(2)
+}
+
+pub fn validate_v2_time_multiplier_config(raw: &serde_json::Value) -> Result<(), String> {
+    use chrono::Timelike;
+    let config: TimeMultiplierConfig = serde_json::from_value(raw.clone())
+        .map_err(|_| "时段倍率配置格式无效".to_string())?;
+    if !config.enable_time_multipliers {
+        return if config.time_multipliers.is_empty() && config.invert_remainder_multiplier.is_none() {
+            Ok(())
+        } else {
+            Err("关闭时段倍率后请移除时段和未规划倍率".to_string())
+        };
+    }
+    let valid_rate = |rate: f64| rate.is_finite() && rate >= 0.0;
+    if !config.invert_remainder_multiplier.is_some_and(valid_rate) {
+        return Err("请填写有效的未规划时段倍率".to_string());
+    }
+    if !(1..=100).contains(&config.time_multipliers.len()) {
+        return Err("已开启时段倍率，请设置 1 至 100 条规则".to_string());
+    }
+    let mut all_day = [false; 7];
+    let mut intervals: [Vec<(u32, u32)>; 7] = std::array::from_fn(|_| Vec::new());
+    for item in config.time_multipliers {
+        if !valid_rate(item.multiplier) || item.days.iter().any(|d| !(1..=7).contains(d)) {
+            return Err("时段倍率或星期无效".to_string());
+        }
+        let days = if item.days.is_empty() { (1..=7).collect() } else { item.days };
+        if item.all_day {
+            if !item.start.is_empty() || !item.end.is_empty() {
+                return Err("全天规则不能同时设置时段".to_string());
+            }
+            for day in days {
+                let slot = &mut all_day[usize::from(day - 1)];
+                if *slot {
+                    return Err("同一天不能设置多条全天规则".to_string());
+                }
+                *slot = true;
+            }
+            continue;
+        }
+        let minute = |s: &str| {
+            chrono::NaiveTime::parse_from_str(s, "%H:%M")
+                .ok()
+                .filter(|t| t.format("%H:%M").to_string() == s)
+                .map(|t| t.num_seconds_from_midnight() / 60)
+        };
+        let (Some(start), Some(end)) = (minute(&item.start), minute(&item.end)) else {
+            return Err("时段必须使用 HH:mm 格式".to_string());
+        };
+        if start == end {
+            return Err("时段的起止时间不能相同".to_string());
+        }
+        for day in days {
+            let idx = usize::from(day - 1);
+            if start < end {
+                intervals[idx].push((start, end));
+            } else {
+                intervals[idx].push((start, 1440));
+                if end > 0 {
+                    intervals[(idx + 1) % 7].push((0, end));
+                }
+            }
+        }
+    }
+    for day in &mut intervals {
+        day.sort_unstable();
+        if day.windows(2).any(|p| p[1].0 < p[0].1) {
+            return Err("时间段有重叠，请修正".to_string());
+        }
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct LegacyTimeMultiplier {
+    start: String,
+    end: String,
+    multiplier: f64,
+}
+
+// Existing rules, and writes made by the previous API, keep the exact v1
+// pricing behavior. Only an explicit v2 save opts a rule into weekly pricing.
+fn resolve_legacy_time_multiplier(
+    config: &serde_json::Value,
+    current_time: chrono::NaiveTime,
+) -> f64 {
+    let Some(rows) = config.get("time_multipliers") else { return 1.0 };
+    let Ok(rows) = serde_json::from_value::<Vec<LegacyTimeMultiplier>>(rows.clone()) else {
+        return 1.0;
+    };
+    for item in rows {
+        let Ok(start) = chrono::NaiveTime::parse_from_str(&item.start, "%H:%M") else { continue };
+        let Ok(end) = chrono::NaiveTime::parse_from_str(&item.end, "%H:%M") else { continue };
+        if if start > end {
+            current_time >= start || current_time < end
+        } else {
+            current_time >= start && current_time < end
+        } {
+            return item.multiplier;
+        }
+    }
+    1.0
+}
+
+fn resolve_config_time_multiplier(
+    config: serde_json::Value,
+    current_time: chrono::NaiveTime,
+    weekday: chrono::Weekday,
+) -> f64 {
+    if config.get("enable_time_multipliers").and_then(|v| v.as_bool()) != Some(true) {
+        return 1.0;
+    }
+    if !has_weekly_time_multiplier_schema(&config) {
+        return resolve_legacy_time_multiplier(&config, current_time);
+    }
+    let Ok(config) = serde_json::from_value::<TimeMultiplierConfig>(config) else {
+        return 1.0;
+    };
+    resolve_time_multiplier(
+        &config.time_multipliers,
+        config.invert_time_multipliers,
+        config.invert_remainder_multiplier,
+        current_time,
+        weekday,
+    )
+}
+
 fn prev_weekday(weekday: chrono::Weekday) -> chrono::Weekday {
     use chrono::Weekday::*;
     match weekday {
@@ -256,25 +387,8 @@ fn resolve_time_multiplier(
 }
 
 impl BillingRule {
-    fn time_multiplier_config(&self) -> Option<TimeMultiplierConfig> {
-        if self.extended_config.is_empty() || self.extended_config == "{}" {
-            return None;
-        }
-        serde_json::from_str(&self.extended_config).ok()
-    }
-
-    /// 是否启用时间段价格倍率（须显式 `enable_time_multipliers: true`）
-    fn time_multipliers_enabled(&self) -> bool {
-        self.time_multiplier_config()
-            .map(|c| c.enable_time_multipliers)
-            .unwrap_or(false)
-    }
-
     /// 按站点默认时区取「当前时刻」的时段倍率（请求开始时锁定用）
     pub fn get_current_multiplier(&self, default_tz: &str) -> f64 {
-        if !self.time_multipliers_enabled() {
-            return 1.0;
-        }
         let tz: chrono_tz::Tz = default_tz.parse().unwrap_or(chrono_tz::Asia::Shanghai);
         let local_now = chrono::Utc::now().with_timezone(&tz);
         self.multiplier_at_local_datetime(local_now.time(), local_now.weekday())
@@ -286,24 +400,10 @@ impl BillingRule {
         current_time: chrono::NaiveTime,
         weekday: chrono::Weekday,
     ) -> f64 {
-        let Some(config) = self.time_multiplier_config() else {
+        let Ok(config) = serde_json::from_str(&self.extended_config) else {
             return 1.0;
         };
-        if !config.enable_time_multipliers {
-            return 1.0;
-        }
-        resolve_time_multiplier(
-            &config.time_multipliers,
-            config.invert_time_multipliers,
-            config.invert_remainder_multiplier,
-            current_time,
-            weekday,
-        )
-    }
-
-    /// 按给定本地时钟（时分秒）匹配时段倍率；半开区间 `[start, end)`，支持跨天
-    pub fn multiplier_at_local_time(&self, current_time: chrono::NaiveTime) -> f64 {
-        self.multiplier_at_local_datetime(current_time, chrono::Utc::now().weekday())
+        resolve_config_time_multiplier(config, current_time, weekday)
     }
 
     /// 将当前时刻倍率写入 `applied_multiplier`（请求开始锁定）
@@ -329,6 +429,68 @@ mod time_multiplier_tests {
             days: days.to_vec(),
             all_day,
         }
+    }
+
+    #[test]
+    fn unversioned_rules_match_previous_production_prices_all_week() {
+        let config = serde_json::json!({
+            "enable_time_multipliers": true,
+            "invert_time_multipliers": true,
+            "invert_remainder_multiplier": 0,
+            "time_multipliers": [
+                {"start":"22:00","end":"02:00","multiplier":0.4,"days":[7],"all_day":true},
+                {"start":"01:00","end":"03:00","multiplier":2,"days":"old ignored value"},
+                {"start":"09:00","end":"12:00","multiplier":0.5,"days":[1]},
+                {"start":"bad","end":"20:00","multiplier":9}
+            ]
+        });
+        for day in [Weekday::Mon, Weekday::Tue, Weekday::Wed, Weekday::Thu, Weekday::Fri, Weekday::Sat, Weekday::Sun] {
+            for minute in 0..1440 {
+                let expected = match minute {
+                    0..=119 | 1320..=1439 => 0.4,
+                    120..=179 => 2.0,
+                    540..=719 => 0.5,
+                    _ => 1.0,
+                };
+                assert_eq!(resolve_config_time_multiplier(config.clone(), at(minute / 60, minute % 60), day), expected);
+            }
+        }
+        let malformed = serde_json::json!({
+            "enable_time_multipliers": true,
+            "time_multipliers": [
+                {"start":"09:00","end":"12:00","multiplier":0.5},
+                {"multiplier":1.1,"all_day":true}
+            ]
+        });
+        assert_eq!(resolve_config_time_multiplier(malformed, at(10, 0), Weekday::Mon), 1.0);
+    }
+
+    #[test]
+    fn weekly_schema_validates_and_prices_explicit_rules() {
+        let mut config = serde_json::json!({
+            "time_multiplier_schema_version": 2,
+            "enable_time_multipliers": true,
+            "invert_remainder_multiplier": 0,
+            "time_multipliers": [
+                {"start":"22:00","end":"02:00","multiplier":0.4,"days":[7]},
+                {"start":"09:00","end":"12:00","multiplier":0.5,"days":[1]},
+                {"multiplier":0.7,"all_day":true,"days":[2]}
+            ]
+        });
+        assert!(validate_v2_time_multiplier_config(&config).is_ok());
+        for (day, h, m, expected) in [
+            (Weekday::Sun, 22, 0, 0.4), (Weekday::Mon, 1, 59, 0.4),
+            (Weekday::Mon, 2, 0, 0.0), (Weekday::Mon, 10, 0, 0.5),
+            (Weekday::Tue, 10, 0, 0.7), (Weekday::Wed, 0, 0, 1.0),
+        ] {
+            assert_eq!(resolve_config_time_multiplier(config.clone(), at(h, m), day), expected);
+        }
+        config["time_multipliers"][1]["start"] = serde_json::json!("01:59");
+        assert!(validate_v2_time_multiplier_config(&config).is_err());
+        config["time_multipliers"][1]["start"] = serde_json::json!("02:00");
+        assert!(validate_v2_time_multiplier_config(&config).is_ok());
+        config["time_multipliers"][2]["days"] = serde_json::json!([8]);
+        assert!(validate_v2_time_multiplier_config(&config).is_err());
     }
 
     #[test]

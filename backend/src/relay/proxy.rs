@@ -1257,6 +1257,13 @@ pub async fn record_and_bill_inner(p: BillRecord<'_>) {
     }
 
     let (settled_cost, apply_balance) = crate::money::settlement_delta(cost, pre_deducted);
+    let task_id = resp_content
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+        .map(|v| super::response_formatter::extract_async_task_id(&v))
+        .unwrap_or_default();
+    let is_freeze = !task_id.is_empty() && billing_detail.as_deref().map_or(false, |d| d.contains("冻结"));
+    let durable_reservation = is_freeze && settled_cost > 0.0 && token.id > 0;
     // 时区解析与额度 slot 预热放在事务开始前：二者需向连接池借第二条连接，
     // 不能发生在结算事务持有行锁期间（12-03 池耗尽根因）
     let tz_pair = if settled_cost > 0.0 || pre_deducted > 0.0 {
@@ -1267,7 +1274,7 @@ pub async fn record_and_bill_inner(p: BillRecord<'_>) {
             &site_tz,
         )
         .await;
-        if settled_cost > 0.0 {
+        if settled_cost > 0.0 && !durable_reservation {
             let limits = super::quota_memory::limits_from_token(token);
             state
                 .quota_memory
@@ -1281,19 +1288,19 @@ pub async fn record_and_bill_inner(p: BillRecord<'_>) {
 
     let res: Result<(), sqlx::Error> = async {
         let mut tx = state.db.pool.begin().await?;
-        // 从响应体自动提取异步任务 ID（复用 response_formatter::extract_async_task_id 统一逻辑）
-        // 提前解析提取，用于判断当前是否为异步任务预扣冻结阶段
-        let task_id = resp_content
-            .as_deref()
-            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
-            .map(|v| super::response_formatter::extract_async_task_id(&v))
-            .unwrap_or_default();
-
-        // 异步任务预扣冻结判定：任务 ID 非空且计费详情中包含“冻结”
-        let is_freeze = !task_id.is_empty() && billing_detail.as_deref().map_or(false, |d| d.contains("冻结"));
+        // Align with refund's lock order: log -> user -> token -> channel.
+        // A freeze becomes observable to another instance only when its token
+        // reservation and ledger are both committed. Never enqueue this debit.
+        if durable_reservation {
+            if let Some(log_id) = pending_log_id {
+                if lock_pending_prepay(&state.db, &mut tx, log_id).await?.is_none() {
+                    return Err(sqlx::Error::Protocol("pending_cas_miss".into()));
+                }
+            }
+        }
 
         if let Some((site_tz, tz)) = &tz_pair {
-            if settled_cost > 0.0 {
+            if settled_cost > 0.0 && !durable_reservation {
                 let _added = super::token_quota::consume_async_or_sync(
                     state,
                     &mut tx,
@@ -1348,6 +1355,18 @@ pub async fn record_and_bill_inner(p: BillRecord<'_>) {
                 .bind(add_gift)
                 .bind(&token.user_id)
                 .execute(&mut *tx)
+                .await?;
+            }
+            if durable_reservation {
+                // This operation has already passed admission; persist the full
+                // amount, even if another request reached an in-memory limit.
+                super::token_quota::reserve_frozen_task(
+                    &state.db,
+                    &mut tx,
+                    token.id,
+                    settled_cost,
+                    tz,
+                )
                 .await?;
             }
 
@@ -1476,6 +1495,11 @@ pub async fn record_and_bill_inner(p: BillRecord<'_>) {
     .await;
     // last_used_at 已移出结算事务：commit 后独立短语句，失败仅告警、不影响计费落库
     if res.is_ok() {
+        if durable_reservation {
+            // Rehydrate from durable state rather than applying an increment
+            // after a different process may already have settled or refunded it.
+            state.quota_memory.invalidate_token(token.id);
+        }
         if let Err(e) = sqlx::query(&state.db.format_query(
             "UPDATE api_tokens SET last_used_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?"
         ))

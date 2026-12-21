@@ -44,6 +44,13 @@ function parseStatusCodeFilter(raw?: string): number | undefined {
   return /^\d+$/.test(s) ? Number(s) : undefined;
 }
 
+type LogStats = {
+  total_cost: number;
+  success_count: number;
+  fail_count: number;
+  _stats_meta?: { state: 'fresh' | 'cached' | 'unavailable'; as_of: string | null; exact_total: boolean };
+};
+
 type LogListFilters = {
   modelFilter?: string;
   searchKeyword?: string;
@@ -210,7 +217,8 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
   const [allowDetails, setAllowDetails] = useState(true);
   const [dateRange, setDateRange] = useState<[any, any] | null>(() => [dayjs().startOf('day'), dayjs().endOf('day')]);
   const [exporting, setExporting] = useState(false);
-  const [stats, setStats] = useState<{ total_cost: number; success_count: number; fail_count: number }>({ total_cost: 0, success_count: 0, fail_count: 0 });
+  const [stats, setStats] = useState<LogStats | null>(null);
+  const exactTotal = stats?._stats_meta?.exact_total !== false;
   const { user } = useAuthStore();
   const isSuperAdmin = user?.role === 'admin' && !user?.admin_group_id;
   const screens = useBreakpoint();
@@ -291,7 +299,9 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
         }),
       };
 
-      const resp = await (request.get('/logs', { params, signal }) as unknown as Promise<{ data: RequestLog[]; total: number; allow_details?: boolean }>);
+      const resp = await request.get<unknown, LogStats & { data: RequestLog[]; total: number; allow_details?: boolean }>(
+        '/logs', { params, signal, headers: { 'X-Stats-Meta': '1' } },
+      );
       if (!queryGuardRef.current.isCurrent(signal)) return;
       setLogs(resp.data);
       setTotal(resp.total);
@@ -299,13 +309,11 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
       if (resp.allow_details !== undefined) {
         setAllowDetails(resp.allow_details);
       }
-      setStats({
-        total_cost: (resp as any).total_cost || 0,
-        success_count: (resp as any).success_count || 0,
-        fail_count: (resp as any).fail_count || 0,
-      });
+      const { total_cost, success_count, fail_count, _stats_meta } = resp;
+      setStats({ total_cost, success_count, fail_count, _stats_meta });
     } catch (e) {
-      if (isRequestAborted(e)) return;
+      if (isRequestAborted(e) || !queryGuardRef.current.isCurrent(signal)) return;
+      setStats(null);
       console.error(e);
     } finally {
       if (queryGuardRef.current.isCurrent(signal)) {
@@ -798,7 +806,14 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
             </div>
           </div>
         </div>
-        {total > 0 && (
+        {!loading && stats && (stats._stats_meta?.state === 'unavailable' || !exactTotal || !Number.isFinite(stats.total_cost)) ? (
+          <div role="status" style={{ marginTop: 8 }}>
+            <Text type="secondary" style={{ fontSize: 12 }}>
+              {t('logs.stats_busy', '统计暂不可用，仍可查看日志。')}
+              {!exactTotal && t('logs.partial_pages', '分页仅覆盖已查到的记录，不代表总数。')}
+            </Text>
+          </div>
+        ) : !loading && stats && total > 0 && (
           <div style={{ marginTop: 8 }}>
             <Space size={12} wrap split={<span style={{ color: themeToken.colorBorder }}>|</span>}>
               <Text type="secondary" style={{ fontSize: 12 }}>{t('logs.requests', '请求')} <strong style={{ color: themeToken.colorText }}>{total}</strong></Text>
@@ -806,6 +821,9 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
               <Text type="secondary" style={{ fontSize: 12 }}>{t('logs.fail', '失败')} <strong style={{ color: themeToken.colorText }}>{stats.fail_count}</strong></Text>
               <Text type="secondary" style={{ fontSize: 12 }}>{t('logs.success_rate', '成功率')} <strong style={{ color: themeToken.colorText }}>{total > 0 ? ((stats.success_count / total) * 100).toFixed(1) : '0.0'}%</strong></Text>
               <Text type="secondary" style={{ fontSize: 12 }}>{t('logs.total_cost', '成本合计')} <strong style={{ color: themeToken.colorText }}>{currencySymbol}{stats.total_cost.toFixed(6)}</strong></Text>
+              {stats._stats_meta?.as_of && <Text type="secondary" style={{ fontSize: 12 }}>
+                {stats._stats_meta.state === 'cached' ? '缓存统计截至' : '统计截至'} {formatApiDateTime(stats._stats_meta.as_of)}
+              </Text>}
             </Space>
           </div>
         )}
@@ -902,7 +920,7 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
             current: page,
             pageSize,
             onChange: (p: number, s: number) => { setPage(p); setPageSize(s); },
-            showQuickJumper: true,
+            showQuickJumper: exactTotal,
           }}
           renderCard={(record: any) => {
             const userName = record.user_nickname || record.user_id?.slice(0, 8) || '-';
@@ -1020,7 +1038,7 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
             pageSize,
             onChange: (p, s) => { setPage(p); setPageSize(s); },
             showSizeChanger: true,
-            showQuickJumper: true,
+            showQuickJumper: exactTotal,
           }}
           onChange={(pagination, filters: any) => {
             let shouldResetPage = false;

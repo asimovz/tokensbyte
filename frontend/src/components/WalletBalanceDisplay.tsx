@@ -39,11 +39,11 @@ interface WalletBalanceDisplayProps {
   totalGiftRecharge?: number;
   /** 列表页展示消费合计（used_quota / gift_used_quota），优先于总充值 */
   showConsumption?: boolean;
-  /** 当月消费合计（传入后标签变为「本月消费合计」） */
+  /** null 表示本月统计未知，undefined 则展示历史消费。 */
   monthConsumption?: {
     system_cost: number;
     gift_cost: number;
-  };
+  } | null;
 }
 
 const WalletBalanceDisplay: React.FC<WalletBalanceDisplayProps> = ({
@@ -86,6 +86,7 @@ const WalletBalanceDisplay: React.FC<WalletBalanceDisplayProps> = ({
   const isMonthView = !!monthStats;
   const hasTotalRecharge = totalRecharge !== undefined;
   const isMonthConsumption = showConsumption && !!monthConsumption;
+  const missingMonth = showConsumption && monthConsumption === null;
 
   let displayTotal: number;
   let displayGiftTotal: number;
@@ -94,7 +95,7 @@ const WalletBalanceDisplay: React.FC<WalletBalanceDisplayProps> = ({
   if (showConsumption) {
     displayTotal = isMonthConsumption ? monthConsumption.system_cost : used;
     displayGiftTotal = isMonthConsumption ? monthConsumption.gift_cost : gift_used;
-    labelPrefix = isMonthConsumption ? '本月消费合计' : '消费合计';
+    labelPrefix = isMonthConsumption || missingMonth ? '本月消费合计' : '消费合计';
   } else {
     displayTotal = isMonthView ? monthStats.recharge_amount : (hasTotalRecharge ? totalRecharge : total);
     displayGiftTotal = isMonthView ? monthStats.gift_amount : (totalGiftRecharge !== undefined ? totalGiftRecharge : gift_total);
@@ -159,7 +160,7 @@ const WalletBalanceDisplay: React.FC<WalletBalanceDisplayProps> = ({
           </div>
           <div style={{ fontSize: 11, marginTop: 2, color: isLight ? 'rgba(0,0,0,0.45)' : 'rgba(255,255,255,0.45)' }}>
             <span style={{ marginRight: 4 }}>{labelPrefix}</span>
-            {currencySymbol}{displayTotal.toFixed(6)}
+            {missingMonth ? '—' : currencySymbol + displayTotal.toFixed(6)}
           </div>
         </div>
         <Progress 
@@ -184,7 +185,7 @@ const WalletBalanceDisplay: React.FC<WalletBalanceDisplayProps> = ({
           </div>
           <div style={{ fontSize: 11, marginTop: 2, color: isLight ? 'rgba(0,0,0,0.45)' : 'rgba(255,255,255,0.45)' }}>
             <span style={{ marginRight: 4 }}>{labelPrefix}</span>
-            {currencySymbol}{displayGiftTotal.toFixed(6)}
+            {missingMonth ? '—' : currencySymbol + displayGiftTotal.toFixed(6)}
           </div>
         </div>
         <Progress 

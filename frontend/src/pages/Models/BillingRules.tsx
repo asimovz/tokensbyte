@@ -16,17 +16,19 @@ import RateDisplay from './RateDisplay';
 import TimeMultiplierChart from './TimeMultiplierChart';
 import {
   ALL_WEEKDAYS,
+  TIME_MULTIPLIER_SCHEMA_VERSION,
+  billingEditorHeaders,
+  existingBillingRuleHeaders,
   expandTimeMultiplierIntervals,
   findOverlappingAllDayDays,
   findOverlappingTimeMultipliers,
   formatWeekdayRange,
-  hasExplicitRemainder,
-  invertRemainderFromExt,
   isAllDayMultiplier,
   isAllWeekdays,
-  migrateLegacyInvertItems,
   normalizeWeekdays,
+  readTimeMultiplierSchedule,
   resolveTimeMultiplierAt,
+  timeMultiplierConfigFields,
 } from '../../utils/timeMultipliers';
 import { useThemeStore } from '../../store/theme';
 import { formDefaultFreeImageCount, resolveFreeImageCount } from '../../utils/billingFreeImages';
@@ -41,6 +43,8 @@ import { type ModelProvider, type ModelType } from '../../types';
 import ClassificationFilter from '../../components/Models/ClassificationFilter';
 const { Title, Text } = Typography;
 const { useBreakpoint } = Grid;
+
+const clockPickerValue = (clock: string) => dayjs.utc(`2000-01-01T${clock}:00Z`);
 
 const GPT_BILLING_ITEMS = [
   { key: 'input_text', label: '输入文本 (Text Input)' },
@@ -249,6 +253,7 @@ const PriceTableRow: React.FC<PriceTableRowProps> = ({
 };
 
 interface BillingRuleData {
+  revision?: string;
   id: number;
   name: string;
   billing_type: string;
@@ -330,7 +335,8 @@ const RealTimeClock: React.FC<{
   enabled?: boolean;
   items?: any[];
   remainder?: number;
-}> = ({ defaultTz, enabled, items, remainder }) => {
+  invert?: boolean;
+}> = ({ defaultTz, enabled, items, remainder, invert = true }) => {
   const [time, setTime] = useState(dayjs());
 
   useEffect(() => {
@@ -340,32 +346,22 @@ const RealTimeClock: React.FC<{
     return () => clearInterval(timer);
   }, []);
 
-  let displayTime = time;
-  let offsetStr = time.format('Z');
+  let displayTime;
   try {
-    if (defaultTz) {
-      if (defaultTz.startsWith('UTC') || defaultTz.match(/^[+-]\d/)) {
-        const offset = defaultTz.replace('UTC', '');
-        displayTime = time.utcOffset(offset);
-        offsetStr = displayTime.format('Z');
-      } else {
-        displayTime = time.tz(defaultTz);
-        offsetStr = displayTime.format('Z');
-      }
-    }
-  } catch (e) {
-    // Ignore invalid timezone
+    displayTime = time.tz(defaultTz || 'Asia/Shanghai');
+  } catch {
+      displayTime = time.tz('Asia/Shanghai');
   }
 
   const weekday = displayTime.day() === 0 ? 7 : displayTime.day();
   const minutes = displayTime.hour() * 60 + displayTime.minute();
   const currentRate = enabled
-    ? resolveTimeMultiplierAt(items, true, weekday, minutes, remainder)
+    ? resolveTimeMultiplierAt(items, invert, weekday, minutes, remainder)
     : 1;
 
   return (
     <Text type="secondary" style={{ fontSize: 12 }}>
-      当前管理后台系统时间: {displayTime.format('YYYY-MM-DD HH:mm:ss')} (UTC{offsetStr})
+      当前管理后台系统时间: {displayTime.format('YYYY-MM-DD HH:mm:ss')} (UTC{displayTime.format('Z')})
       {enabled ? ` · 此刻 ${currentRate.toFixed(2)} 倍` : ''}
     </Text>
   );
@@ -407,6 +403,9 @@ const BillingRules: React.FC = () => {
   const [pageSize, setPageSize] = useState(15);
   const [isModalVisible, setIsModalVisible] = useState(false);
   const [editingItem, setEditingItem] = useState<BillingRuleData | null>(null);
+  const [savedSchedule, setSavedSchedule] = useState<Record<string, unknown>>({});
+  const [legacySchedule, setLegacySchedule] = useState(false);
+  const [scheduleDirty, setScheduleDirty] = useState(false);
   const [billingType, setBillingType] = useState('tokens');
   const [form] = Form.useForm();
   const screens = useBreakpoint();
@@ -534,6 +533,9 @@ const BillingRules: React.FC = () => {
 
   const handleAdd = () => {
     setEditingItem(null);
+    setSavedSchedule({});
+    setLegacySchedule(false);
+    setScheduleDirty(false);
     setBillingType('tokens');
     setKlingPriceTable({});
     setKlingDisabledKeys([]);
@@ -652,19 +654,17 @@ const BillingRules: React.FC = () => {
       setVolcCascadeDisabledKeys([]);
     }
 
-    let timeMultipliers = [];
-    if (Array.isArray(ext.time_multipliers)) {
-      timeMultipliers = ext.time_multipliers.map((i: any) => ({
-        start: i.start ? dayjs(i.start, 'HH:mm') : null,
-        end: i.end ? dayjs(i.end, 'HH:mm') : null,
-        multiplier: i.multiplier ?? 1.0,
-        days: normalizeWeekdays(i.days),
-        all_day: !!i.all_day,
-      })).filter((i: any) => i.all_day || (i.start && i.end));
-      if (ext.invert_time_multipliers && !hasExplicitRemainder(ext)) {
-        timeMultipliers = migrateLegacyInvertItems(timeMultipliers);
-      }
-    }
+    const currentSchedule = readTimeMultiplierSchedule(ext);
+    setSavedSchedule(timeMultiplierConfigFields(ext));
+    setLegacySchedule(!currentSchedule.advanced);
+    setScheduleDirty(false);
+    const timeMultipliers = currentSchedule.items.map((i) => ({
+      start: typeof i.start === 'string' ? clockPickerValue(i.start) : null,
+      end: typeof i.end === 'string' ? clockPickerValue(i.end) : null,
+      multiplier: i.multiplier ?? 1.0,
+      days: normalizeWeekdays(i.days),
+      all_day: !!i.all_day,
+    }));
 
     let sd2_resolutions: any[] = [];
     if (ext.resolution_rates) {
@@ -732,9 +732,9 @@ const BillingRules: React.FC = () => {
         return gptValues;
       })(),
       extended_config: {
-        enable_time_multipliers: !!ext.enable_time_multipliers,
-        invert_time_multipliers: !!ext.invert_time_multipliers,
-        invert_remainder_multiplier: invertRemainderFromExt(ext),
+        enable_time_multipliers: currentSchedule.enabled,
+        invert_time_multipliers: currentSchedule.invert,
+        invert_remainder_multiplier: currentSchedule.remainder ?? 1,
         time_multipliers: timeMultipliers,
         web_search_rate: ext.web_search_rate || 0,
         cache_creation_5m_rate: ext.cache_creation_5m_rate || 0,
@@ -772,24 +772,44 @@ const BillingRules: React.FC = () => {
     }
   }, [items]);
 
-  const handleDelete = async (id: number) => {
+  const writeHeaders = (item: BillingRuleData) => {
+    const headers = existingBillingRuleHeaders(item.revision);
+    if (!headers) {
+      message.warning('此计费规则缺少最新版本，请刷新后重试。');
+      fetchItems();
+    }
+    return headers;
+  };
+
+  const showWriteConflict = (error: any) => {
+    if (error?.response?.status !== 409) return false;
+    message.warning('计费规则已更新，请刷新并重新打开后再操作。');
+    fetchItems();
+    return true;
+  };
+
+  const handleDelete = async (item: BillingRuleData) => {
+    const headers = writeHeaders(item);
+    if (!headers) return;
     try {
-      await request.delete(`/billing-rules/${id}`);
+      await request.delete(`/billing-rules/${item.id}`, { headers });
       message.success(t('common.success'));
       fetchItems();
     } catch (e) {
       console.error(e);
-      message.error(t('common.error'));
+      if (!showWriteConflict(e)) message.error(t('common.error'));
     }
   };
 
   const handleSave = async (values: any) => {
+    const headers = editingItem ? writeHeaders(editingItem) : billingEditorHeaders();
+    if (!headers) return;
     try {
       // 提取并校验时间段倍率设置
       const enableTimeMultipliers = form.getFieldValue(['extended_config', 'enable_time_multipliers']) === true;
-      let timeMultipliers = form.getFieldValue(['extended_config', 'time_multipliers']) || [];
+      const timeMultipliers = form.getFieldValue(['extended_config', 'time_multipliers']) || [];
 
-      if (enableTimeMultipliers) {
+      if (scheduleDirty && enableTimeMultipliers) {
         if (!timeMultipliers.length) {
           message.error("已开启时间段价格倍率，请至少添加一条时段或全天规则");
           return;
@@ -797,7 +817,7 @@ const BillingRules: React.FC = () => {
         const intervals: { start: number; end: number; day: number; index: number }[] = [];
         for (let i = 0; i < timeMultipliers.length; i++) {
           const item = timeMultipliers[i];
-          if (item.multiplier === undefined || item.multiplier === null || Number(item.multiplier) < 0) {
+          if (typeof item.multiplier !== 'number' || !Number.isFinite(item.multiplier) || item.multiplier < 0) {
             message.error(`第 ${i + 1} 个规则的倍率无效`);
             return;
           }
@@ -985,12 +1005,15 @@ const BillingRules: React.FC = () => {
       }
 
       // 将时间段倍率配置序列化为 HH:mm 并写入 extConfig
-      const invertRemainderRaw = Number(form.getFieldValue(['extended_config', 'invert_remainder_multiplier']));
-      if (enableTimeMultipliers && (!Number.isFinite(invertRemainderRaw) || invertRemainderRaw < 0)) {
+      const invertRemainderRaw = form.getFieldValue(['extended_config', 'invert_remainder_multiplier']);
+      if (scheduleDirty && enableTimeMultipliers && (typeof invertRemainderRaw !== 'number' || !Number.isFinite(invertRemainderRaw) || invertRemainderRaw < 0)) {
         message.error('请填写未规划时段倍率');
         return;
       }
-      if (enableTimeMultipliers) {
+      if (!scheduleDirty) {
+        // Saving other rates must never reinterpret, normalize or upgrade stored schedules.
+        extConfig = { ...extConfig, ...savedSchedule };
+      } else if (enableTimeMultipliers) {
         const formattedMultipliers = timeMultipliers.map((item: any) => {
           const days = normalizeWeekdays(item.days);
           if (isAllDayMultiplier(item)) {
@@ -1009,6 +1032,7 @@ const BillingRules: React.FC = () => {
         });
         extConfig = {
           ...extConfig,
+          time_multiplier_schema_version: TIME_MULTIPLIER_SCHEMA_VERSION,
           enable_time_multipliers: true,
           invert_time_multipliers: true,
           invert_remainder_multiplier: invertRemainderRaw,
@@ -1017,6 +1041,7 @@ const BillingRules: React.FC = () => {
       } else {
         extConfig = {
           ...extConfig,
+          time_multiplier_schema_version: TIME_MULTIPLIER_SCHEMA_VERSION,
           enable_time_multipliers: false,
           invert_time_multipliers: false,
           time_multipliers: [],
@@ -1082,20 +1107,23 @@ const BillingRules: React.FC = () => {
       };
 
       if (editingItem) {
-        await request.put(`/billing-rules/${editingItem.id}`, payload);
+        await request.put(`/billing-rules/${editingItem.id}`, payload, { headers });
       } else {
-        await request.post('/billing-rules', payload);
+        await request.post('/billing-rules', payload, { headers });
       }
       message.success(t('common.success'));
       setIsModalVisible(false);
       fetchItems();
     } catch (e) {
       console.error(e);
+      showWriteConflict(e);
     }
   };
 
   const handleRestoreDefault = async () => {
     if (!editingItem) return;
+    const headers = writeHeaders(editingItem);
+    if (!headers) return;
     Modal.confirm({
       title: '确认恢复默认？',
       content: '此操作将覆盖当前计费规则下的所有费率、定价阶梯与配置，恢复为系统默认初始状态。此操作不可撤销，是否继续？',
@@ -1104,7 +1132,7 @@ const BillingRules: React.FC = () => {
       okButtonProps: { danger: true },
       onOk: async () => {
         try {
-          const resp = await (request.post(`/billing-rules/${editingItem.id}/restore-default`) as any);
+          const resp = await (request.post(`/billing-rules/${editingItem.id}/restore-default`, undefined, { headers }) as any);
           message.success('恢复默认成功');
           // 更新表单回显与编辑状态
           handleEdit(resp);
@@ -1112,7 +1140,7 @@ const BillingRules: React.FC = () => {
           fetchItems();
         } catch (e: any) {
           console.error(e);
-          message.error(e?.response?.data?.message || '恢复默认失败');
+          if (!showWriteConflict(e)) message.error(e?.response?.data?.message || '恢复默认失败');
         }
       }
     });
@@ -1203,7 +1231,7 @@ const BillingRules: React.FC = () => {
               <Button icon={<DeleteOutlined />} disabled size="small" />
             </Tooltip>
           ) : (
-            <Popconfirm title={t('common.confirm_delete')} onConfirm={() => handleDelete(record.id)}>
+            <Popconfirm title={t('common.confirm_delete')} onConfirm={() => handleDelete(record)}>
               <Button icon={<DeleteOutlined />} danger size="small" />
             </Popconfirm>
           )}
@@ -1350,7 +1378,7 @@ const BillingRules: React.FC = () => {
                           <Button size="small" icon={<DeleteOutlined />} disabled />
                         </Tooltip>
                       ) : (
-                        <Popconfirm title={t('common.confirm_delete')} onConfirm={() => handleDelete(record.id)}>
+                        <Popconfirm title={t('common.confirm_delete')} onConfirm={() => handleDelete(record)}>
                           <Button size="small" icon={<DeleteOutlined />} danger />
                         </Popconfirm>
                       )}
@@ -1389,7 +1417,13 @@ const BillingRules: React.FC = () => {
           }
         >
           <div style={{ maxWidth: 1400, margin: '0 auto' }}>
-            <Form form={form} layout="vertical" onFinish={handleSave}>
+            <Form form={form} layout="vertical" onFinish={handleSave} onValuesChange={(changed) => {
+              const keys = changed.extended_config;
+              if (keys && (Object.hasOwn(keys, 'enable_time_multipliers') ||
+                Object.hasOwn(keys, 'invert_remainder_multiplier') || Object.hasOwn(keys, 'time_multipliers'))) {
+                setScheduleDirty(true);
+              }
+            }}>
               <Row gutter={16}>
                 <Col xs={24} sm={12}>
                   <Form.Item name="name" label="大模型计费模版名称" rules={[{ required: true }]}>
@@ -2864,6 +2898,10 @@ const BillingRules: React.FC = () => {
                   const remainder = Number.isFinite(remainderRaw) && remainderRaw >= 0
                     ? remainderRaw
                     : 1;
+                  const stored = readTimeMultiplierSchedule(savedSchedule);
+                  const effective = scheduleDirty
+                    ? { enabled, items: previewItems, invert: true, remainder }
+                    : stored;
                   return (
                     <RuleContainer
                       isLight={_isLight}
@@ -2872,18 +2910,36 @@ const BillingRules: React.FC = () => {
                         <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
                           <RealTimeClock
                             defaultTz={settings?.site?.default_timezone || 'Asia/Shanghai'}
-                            enabled={enabled}
-                            items={previewItems}
-                            remainder={remainder}
+                            enabled={effective.enabled}
+                            items={effective.items}
+                            invert={effective.invert}
+                            remainder={effective.remainder}
                           />
-                          <Form.Item name={['extended_config', 'enable_time_multipliers']} valuePropName="checked" style={{ margin: 0 }}>
+                          {!legacySchedule && <Form.Item name={['extended_config', 'enable_time_multipliers']} valuePropName="checked" style={{ margin: 0 }}>
                             <Switch size="small" />
-                          </Form.Item>
+                          </Form.Item>}
                         </div>
                       }
                       description="上方填的是默认价格（倍率 1.00）。开启后按星期规划各时段倍率，该倍率即模型当前价（优先级最高）。实际结算 = 默认价 × 当时时段倍率 × 用户等级/模型折扣 × 渠道倍率。时段之间只取一档、不叠加。没写到的时段用「未规划」倍率。按站点时区、请求开始锁定。"
                     >
-                      {enabled && (
+                      {legacySchedule && (
+                        <>
+                          <Alert
+                            type="info"
+                            showIcon
+                            title="旧规则仍按原方式计费：每天按原顺序匹配时段，未命中用 1.00 倍；星期、全天和反向字段不参与。"
+                            action={<Button size="small" onClick={() => {
+                              setLegacySchedule(false);
+                              setScheduleDirty(true);
+                            }}>改用按星期规划</Button>}
+                          />
+                          {stored.enabled && stored.items.length > 0 && (
+                            <TimeMultiplierChart items={stored.items} invert={false} isLight={_isLight}
+                              description="当前旧规则的实际倍率。每天相同；重叠时优先使用原顺序中首个匹配时段。" />
+                          )}
+                        </>
+                      )}
+                      {!legacySchedule && enabled && (
                         <>
                           <div style={{
                             display: 'flex',
@@ -3107,8 +3163,8 @@ const BillingRules: React.FC = () => {
                               </>
                             )}
                           </Form.List>
-                          {previewItems.length > 0 && (
-                            <TimeMultiplierChart items={previewItems} invert remainder={remainder} isLight={_isLight} />
+                          {effective.items.length > 0 && (
+                            <TimeMultiplierChart items={effective.items} invert={effective.invert} remainder={effective.remainder} isLight={_isLight} />
                           )}
                         </>
                       )}

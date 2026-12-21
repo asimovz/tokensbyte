@@ -167,6 +167,18 @@ async fn consume_db_with_keys(
     Ok(())
 }
 
+/// Persist an already-admitted async task's full reservation atomically with
+/// the frozen task record; over-limit in-flight requests are still accounted.
+pub(super) async fn reserve_frozen_task(
+    db: &Database,
+    tx: &mut Transaction<'_, Postgres>,
+    token_id: i64,
+    amount: f64,
+    tz_name: &str,
+) -> Result<(), sqlx::Error> {
+    consume_db_only(db, tx, token_id, amount, tz_name).await
+}
+
 /// 仅写 DB（不改内存）；按当前时刻 tz 算 keys（同步路径兼容）。
 async fn consume_db_only(
     db: &Database,

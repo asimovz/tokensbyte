@@ -62,51 +62,41 @@ const WalletDetailsView: React.FC<WalletDetailsViewProps> = ({
     return [now.startOf('month'), now.endOf('month')];
   });
 
-  const [consumedSystem, setConsumedSystem] = useState<number>(0);
-  const [consumedGift, setConsumedGift] = useState<number>(0);
-  const [consumedLoading, setConsumedLoading] = useState<boolean>(false);
+  const [consumed, setConsumed] = useState<{ system: number; gift: number; asOf?: string; cached: boolean } | null>(null);
+  const [consumedLoading, setConsumedLoading] = useState<boolean>(true);
 
   React.useEffect(() => {
-    if (!user || !user.id) return;
-    
+    setConsumed(null);
+    if (!user?.id) {
+      setConsumedLoading(false);
+      return;
+    }
+    const controller = new AbortController();
+    const { signal } = controller;
     const { start_date, end_date } = toDateRangeParams(filterRange);
 
     setConsumedLoading(true);
 
     // 推荐人查看推荐用户时，使用 team-marketing 专用 API
-    if (useReferralApi) {
-      const params: any = {};
-      if (start_date) params.start_date = start_date;
-      if (end_date) params.end_date = end_date;
-      request.get(`/team-marketing/referral/${user.id}/consumption-stats`, { params }).then((res: any) => {
-        setConsumedSystem(res?.total_system_cost || 0);
-        setConsumedGift(res?.total_gift_cost || 0);
-      }).catch(e => {
-        console.error('Failed to fetch referral consumed amount', e);
-        setConsumedSystem(0);
-        setConsumedGift(0);
-      }).finally(() => {
-        setConsumedLoading(false);
+    const query = useReferralApi
+      ? request.get(`/team-marketing/referral/${user.id}/consumption-stats`, { signal, params: { start_date, end_date } })
+      : request.get('/logs', {
+          signal, headers: { 'X-Stats-Meta': '1' },
+          params: { user_id: user.id, start_date, end_date, per_page: 1 },
+        });
+    query.then((res: any) => {
+      if (signal.aborted || res?._stats_meta?.state === 'unavailable') return;
+      if (!Number.isFinite(res?.total_system_cost) || !Number.isFinite(res?.total_gift_cost)) return;
+      setConsumed({
+        system: res.total_system_cost, gift: res.total_gift_cost,
+        asOf: res._stats_meta?.as_of, cached: res._stats_meta?.state === 'cached',
       });
-    } else {
-      request.get('/logs', {
-        params: {
-          user_id: user.id,
-          start_date,
-          end_date,
-          per_page: 1, // we just need the stats
-        }
-      }).then((res: any) => {
-        setConsumedSystem(res?.total_system_cost || 0);
-        setConsumedGift(res?.total_gift_cost || 0);
-      }).catch(e => {
-        console.error('Failed to fetch consumed amount', e);
-        setConsumedSystem(0);
-        setConsumedGift(0);
-      }).finally(() => {
-        setConsumedLoading(false);
-      });
-    }
+    }).catch(() => {
+      if (!signal.aborted) setConsumed(null);
+    }).finally(() => {
+      if (!signal.aborted) setConsumedLoading(false);
+    });
+    return () => controller.abort();
   }, [filterRange, user.id, useReferralApi]);
 
   const handlePresetChange = (preset: string) => {
@@ -176,8 +166,8 @@ const WalletDetailsView: React.FC<WalletDetailsViewProps> = ({
     rows
       .filter((r: any) => isArkLedger(r.recharge_type || ''))
       .reduce((sum, r) => sum - (Number(r.amount) || 0), 0);
-  const periodConsumedSystem = consumedSystem + arkNetConsume(systemRecharges);
-  const periodConsumedGift = consumedGift + arkNetConsume(giftRecharges);
+  const periodConsumedSystem = consumed ? consumed.system + arkNetConsume(systemRecharges) : '—';
+  const periodConsumedGift = consumed ? consumed.gift + arkNetConsume(giftRecharges) : '—';
   
   const systemUsed = user.used_quota || 0;
   const giftUsed = user.gift_used_quota || 0;
@@ -296,6 +286,12 @@ const WalletDetailsView: React.FC<WalletDetailsViewProps> = ({
           onChange={handleRangeChange} 
           style={{ width: '100%' }} 
         />
+        {!consumedLoading && (!consumed || consumed.asOf) && (
+          <Text type="secondary" role="status">
+            {!consumed ? '所选期间消费统计暂不可用，请稍后再查。'
+              : (consumed.cached ? '消费缓存截至 ' : '消费统计截至 ') + formatApiDateTime(consumed.asOf)}
+          </Text>
+        )}
       </div>
 
       <Tabs defaultActiveKey="system" items={[
@@ -317,7 +313,7 @@ const WalletDetailsView: React.FC<WalletDetailsViewProps> = ({
                 </Col>
                 <Col span={6}>
                   <Card size="small" style={{ background: isLight ? 'rgba(0,0,0,0.02)' : 'rgba(255,255,255,0.02)', border: 'none' }}>
-                    <Statistic title={<span style={{ color: isLight ? 'rgba(0,0,0,0.45)' : 'rgba(255,255,255,0.45)' }}>{`${timePrefix}消费合计`}</span>} value={periodConsumedSystem} precision={6} prefix={currencySymbol} valueStyle={statisticValueStyle} loading={consumedLoading} />
+                    <Statistic title={<span style={{ color: isLight ? 'rgba(0,0,0,0.45)' : 'rgba(255,255,255,0.45)' }}>{`${timePrefix}消费合计`}</span>} value={periodConsumedSystem} precision={6} prefix={consumed ? currencySymbol : null} valueStyle={statisticValueStyle} loading={consumedLoading} />
                   </Card>
                 </Col>
                 <Col span={6}>
@@ -356,7 +352,7 @@ const WalletDetailsView: React.FC<WalletDetailsViewProps> = ({
                 </Col>
                 <Col span={6}>
                   <Card size="small" style={{ background: isLight ? 'rgba(0,0,0,0.02)' : 'rgba(255,255,255,0.02)', border: 'none' }}>
-                    <Statistic title={<span style={{ color: isLight ? 'rgba(0,0,0,0.45)' : 'rgba(255,255,255,0.45)' }}>{`${timePrefix}使用赠送`}</span>} value={periodConsumedGift} precision={6} prefix={currencySymbol} valueStyle={statisticValueStyle} loading={consumedLoading} />
+                    <Statistic title={<span style={{ color: isLight ? 'rgba(0,0,0,0.45)' : 'rgba(255,255,255,0.45)' }}>{`${timePrefix}使用赠送`}</span>} value={periodConsumedGift} precision={6} prefix={consumed ? currencySymbol : null} valueStyle={statisticValueStyle} loading={consumedLoading} />
                   </Card>
                 </Col>
                 <Col span={6}>

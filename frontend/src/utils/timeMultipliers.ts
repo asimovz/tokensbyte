@@ -109,6 +109,81 @@ export type TimeMultiplierRule = {
   all_day?: boolean;
 };
 
+export const TIME_MULTIPLIER_SCHEMA_VERSION = 2;
+
+const TIME_MULTIPLIER_CONFIG_KEYS = [
+  'enable_time_multipliers', 'invert_time_multipliers', 'invert_remainder_multiplier',
+  'time_multipliers', 'time_multiplier_schema_version',
+] as const;
+
+export function billingEditorHeaders(revision?: string): Record<string, string> {
+  return {
+    'X-Billing-Editor-Protocol': String(TIME_MULTIPLIER_SCHEMA_VERSION),
+    ...(revision === undefined ? {} : { 'X-Billing-Rule-Revision': revision }),
+  };
+}
+
+export function existingBillingRuleHeaders(revision: unknown): Record<string, string> | null {
+  return typeof revision === 'string' && /^[0-9a-f]{64}$/.test(revision)
+    ? billingEditorHeaders(revision)
+    : null;
+}
+
+export function timeMultiplierConfigFields(ext: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(TIME_MULTIPLIER_CONFIG_KEYS.filter((key) => Object.hasOwn(ext, key)).map((key) => [key, ext[key]]));
+}
+
+function configuredClock(v: unknown): string | undefined {
+  if (typeof v !== 'string') return undefined;
+  const match = /^\s*([0-9]{1,2}):\s*([0-9]{1,2})$/.exec(v);
+  if (!match || match[0] !== v || Number(match[1]) > 23 || Number(match[2]) > 59) return undefined;
+  return `${match[1].padStart(2, '0')}:${match[2].padStart(2, '0')}`;
+}
+
+export function readTimeMultiplierSchedule(ext: Record<string, unknown> | null | undefined) {
+  const advanced = ext?.time_multiplier_schema_version === TIME_MULTIPLIER_SCHEMA_VERSION;
+  const input = ext?.time_multipliers;
+  const disabled = { advanced, enabled: false, invert: false, remainder: undefined, items: [] as TimeMultiplierRule[] };
+  if (ext?.enable_time_multipliers !== true || !Array.isArray(input)) return disabled;
+  if (advanced && ((ext.invert_time_multipliers !== undefined && typeof ext.invert_time_multipliers !== 'boolean') ||
+    (ext.invert_remainder_multiplier != null && !Number.isFinite(ext.invert_remainder_multiplier)))) return disabled;
+  const items: TimeMultiplierRule[] = [];
+  for (const value of input) {
+    if (!value || typeof value !== 'object' || !Number.isFinite(value.multiplier)) return disabled;
+    if (advanced) {
+      if ((value.start !== undefined && typeof value.start !== 'string') ||
+          (value.end !== undefined && typeof value.end !== 'string') ||
+          (value.all_day !== undefined && typeof value.all_day !== 'boolean') ||
+          (value.days != null && (!Array.isArray(value.days) ||
+            value.days.some((day: unknown) => typeof day !== 'number' || !Number.isInteger(day) || day < 0 || day > 255)))) return disabled;
+      if (value.all_day) {
+        items.push({ multiplier: value.multiplier, days: value.days, all_day: true });
+        continue;
+      }
+    } else if (typeof value.start !== 'string' || typeof value.end !== 'string') {
+      // The old Rust Vec decoder rejected the whole array if one row lacked a typed field.
+      return disabled;
+    }
+    const start = configuredClock(value.start);
+    const end = configuredClock(value.end);
+    if (start && end && start !== end) {
+      // A legacy rule always applies every day; preserve the input order for overlaps.
+      items.push({ start, end, multiplier: value.multiplier, days: advanced ? value.days : undefined });
+    } else if (advanced) {
+      // The advanced evaluator still considers nonmatching rows when resolving the remainder.
+      items.push({ multiplier: value.multiplier, days: value.days });
+    }
+  }
+  const remainder = ext.invert_remainder_multiplier;
+  return {
+    advanced,
+    enabled: true,
+    invert: advanced && ext.invert_time_multipliers === true,
+    remainder: advanced && typeof remainder === 'number' && Number.isFinite(remainder) ? remainder : undefined,
+    items,
+  };
+}
+
 type DayMultiplierSegment = {
   startMin: number;
   endMin: number;
@@ -166,7 +241,7 @@ export function resolveTimeMultiplierAt(
   const matched = list.find((item) => intervalMatches(item, minutes, weekday));
   const hasAllDay = list.some((item) => isAllDayMultiplier(item) && weekdayApplies(item.days, weekday));
   if (matched) {
-    if (invert && rem == null && !hasAllDay) return 1;
+    if (invert && remainder == null && !hasAllDay) return 1;
     const n = Number(matched.multiplier);
     return Number.isFinite(n) ? n : 1;
   }
@@ -183,56 +258,6 @@ export function resolveTimeMultiplierAt(
     return Number.isFinite(m) && m > 0 ? 1 / m : 1;
   }
   return 1;
-}
-
-export function hasExplicitRemainder(ext: { invert_remainder_multiplier?: unknown } | null | undefined): boolean {
-  if (ext == null || ext.invert_remainder_multiplier == null || ext.invert_remainder_multiplier === '') {
-    return false;
-  }
-  const n = Number(ext.invert_remainder_multiplier);
-  return Number.isFinite(n) && n >= 0;
-}
-
-export function invertRemainderFromExt(ext: any): number {
-  const n = Number(ext?.invert_remainder_multiplier);
-  if (Number.isFinite(n) && n >= 0) return n;
-  if (ext?.invert_time_multipliers) {
-    const first = (Array.isArray(ext?.time_multipliers) ? ext.time_multipliers : [])
-      .find((item: any) => !item.all_day && Number(item.multiplier) > 0);
-    if (first) return 1 / Number(first.multiplier);
-  }
-  return 1;
-}
-
-/**
- * 旧「反向」未写 invert_remainder_multiplier：窗口实际按 1.00 计、其余按 1/窗口。
- * 打开编辑页时改写成新格式，避免再保存把峰段从 1.00 变成填写值。
- * 与同日全天规则重叠的星期仍保留填写倍率（后端当天有全天时不把窗口改成 1.00）。
- */
-export function migrateLegacyInvertItems(items: TimeMultiplierRule[]): TimeMultiplierRule[] {
-  const allDayDays = new Set<number>();
-  items.forEach((item) => {
-    if (isAllDayMultiplier(item)) {
-      normalizeWeekdays(item.days).forEach((d) => allDayDays.add(d));
-    }
-  });
-  const next: TimeMultiplierRule[] = [];
-  items.forEach((item) => {
-    if (isAllDayMultiplier(item)) {
-      next.push(item);
-      return;
-    }
-    const days = normalizeWeekdays(item.days);
-    const keepDays = days.filter((d) => allDayDays.has(d));
-    const flipDays = days.filter((d) => !allDayDays.has(d));
-    if (flipDays.length > 0) {
-      next.push({ ...item, days: flipDays, multiplier: 1 });
-    }
-    if (keepDays.length > 0) {
-      next.push({ ...item, days: keepDays });
-    }
-  });
-  return next;
 }
 
 function collectBoundaries(items: TimeMultiplierRule[], weekday: number): number[] {

@@ -15,6 +15,7 @@ mod error;
 mod middleware;
 mod models;
 mod money;
+mod pending_recovery_mode;
 mod providers;
 mod relay;
 mod services;
@@ -98,6 +99,9 @@ async fn main() -> anyhow::Result<()> {
         .with(file_layer)
         .init();
 
+    // Validate before any database connection, migrations, or shared-state writes.
+    let recovery_mode = pending_recovery_mode::PendingRecoveryMode::from_env()
+        .map_err(anyhow::Error::msg)?;
     let config_data = AppConfig::from_env();
     let database = Database::new(&config_data.database_url).await?;
     database.run_migrations().await?;
@@ -140,8 +144,14 @@ async fn main() -> anyhow::Result<()> {
 
     let mut bg_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
-    // 1. 启动时恢复：处理上次中断遗留的"处理中"日志，退还预扣费（直接同步执行）
-    relay::proxy::recover_interrupted_logs(&state).await;
+    // Retain legacy sweeps for isolated compatibility testing only.
+    // Disabled mode requires a separate, owner-safe orphan reconciliation path.
+    if recovery_mode.allows_legacy_sweeps() {
+        tracing::warn!("[PendingRecovery] legacy sweeps enabled; do not use on a shared database");
+        relay::proxy::recover_interrupted_logs(&state).await;
+    } else {
+        tracing::info!("[PendingRecovery] unscoped startup and age-only sweeps are disabled");
+    }
 
     // 启动时预热：从数据库加载火山方舟视频监控的调试日志开关状态
     #[cfg(feature = "commercial_plugins")]
@@ -180,16 +190,18 @@ async fn main() -> anyhow::Result<()> {
         },
     ));
 
-    // 5. 启动孤儿日志清理定时任务（每 5 分钟检查 status_code=0 超过 30 分钟的日志）
-    bg_handles.push(spawn_cron_task(
-        state.clone(),
-        shutdown_rx.clone(),
-        300,
-        "OrphanLogsCleanup",
-        |s| async move {
-            relay::proxy::cleanup_orphan_pending_logs(&s).await;
-        },
-    ));
+    // This sweep is also unscoped and can close an active stream by age alone.
+    if recovery_mode.allows_legacy_sweeps() {
+        bg_handles.push(spawn_cron_task(
+            state.clone(),
+            shutdown_rx.clone(),
+            300,
+            "OrphanLogsCleanup",
+            |s| async move {
+                relay::proxy::cleanup_orphan_pending_logs(&s).await;
+            },
+        ));
+    }
 
     // 6. 每日维护（下一次 UTC 21:00 = 站点 05:00）：日志正文按 id 窗口三台分片清理，
     //    归档 / TOS 过期 / 火山素材保留清理由抢到协调者锁的一台执行

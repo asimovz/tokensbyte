@@ -8,7 +8,7 @@
 import React from 'react';
 import { Space, Tag, Typography, Tooltip } from 'antd';
 import { resolveFreeImageCount } from '../../utils/billingFreeImages';
-import { formatWeekdayRange, isAllWeekdays } from '../../utils/timeMultipliers';
+import { formatWeekdayRange, isAllWeekdays, readTimeMultiplierSchedule } from '../../utils/timeMultipliers';
 
 const ZH_WEEKDAY_LABELS = ['一', '二', '三', '四', '五', '六', '日'];
 
@@ -95,7 +95,12 @@ const RateDisplay: React.FC<RateDisplayProps> = ({ rule, currencySymbol, formatP
 
   // 解析 extended_config
   let ext: Record<string, any> = {};
-  try { if (rule.extended_config) ext = JSON.parse(rule.extended_config); } catch { }
+  try {
+    if (rule.extended_config) {
+      const parsed = JSON.parse(rule.extended_config);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) ext = parsed;
+    }
+  } catch { }
 
   // 统一解析 pricing_tiers 数组
   const tiers = (() => {
@@ -456,9 +461,8 @@ const RateDisplay: React.FC<RateDisplayProps> = ({ rule, currencySymbol, formatP
     return <Text type="secondary" style={s}>{fp(rule.duration_rate)}/s</Text>;
   };
 
-  const hasTimeMultipliers = ext?.enable_time_multipliers && Array.isArray(ext.time_multipliers) && ext.time_multipliers.length > 0;
-  const invertRemainder = Number(ext?.invert_remainder_multiplier);
-  const invertRemainderOk = ext?.invert_remainder_multiplier != null && Number.isFinite(invertRemainder) && invertRemainder >= 0;
+  const schedule = readTimeMultiplierSchedule(ext);
+  const hasTimeMultipliers = schedule.enabled && schedule.items.length > 0;
   const titleLabel = hideRuleLabel ? '计费' : ruleLabel;
 
   return (
@@ -470,16 +474,20 @@ const RateDisplay: React.FC<RateDisplayProps> = ({ rule, currencySymbol, formatP
           <Tooltip title={
             <div>
               <div style={{ fontWeight: 600, marginBottom: 4 }}>
-                已启用时段倍率 (共 {ext.time_multipliers.length} 条，相对上方默认价)
-                {invertRemainderOk ? ` · 未规划 ${invertRemainder.toFixed(2)} 倍` : ''}
+                已启用时段倍率 (共 {schedule.items.length} 条，相对上方默认价)
+                {!schedule.advanced ? ' · 旧规则：未命中 1.00 倍' :
+                  schedule.remainder !== undefined ? ` · 已规划时段的当日未命中 ${schedule.remainder.toFixed(2)} 倍` : ''}
               </div>
-              {ext.time_multipliers.map((tm: any, i: number) => {
+              {!schedule.advanced && <div style={{ fontSize: 11 }}>每天相同；重叠时首个匹配时段优先。</div>}
+              {schedule.advanced && schedule.invert && schedule.remainder === undefined &&
+                <div style={{ fontSize: 11 }}>反向兼容模式，下方为配置值；命中具体时段且当日无全天规则时为 1.00 倍。</div>}
+              {schedule.items.map((tm, i) => {
                 const daysText = isAllWeekdays(tm.days) ? '每天' : formatWeekdayRange(tm.days, ZH_WEEKDAY_LABELS);
                 const ratio = Number(tm.multiplier);
                 const allDay = !!tm.all_day;
                 return (
                   <div key={i} style={{ fontSize: 11 }}>
-                    {allDay ? '全天' : `${tm.start} - ${tm.end}`} {daysText}: <b>{ratio.toFixed(2)}倍</b>
+                    {allDay ? '全天' : tm.start && tm.end ? `${tm.start} - ${tm.end}` : '无有效时段'} {daysText}: <b>{ratio.toFixed(2)}倍</b>
                     {allDay ? '（可被更细时段覆盖）' : ''}
                   </div>
                 );

@@ -1,0 +1,64 @@
+//! The legacy sweeps cannot distinguish a stale request from a live request owned
+//! by another replica. Both are gated by the same setting to prevent bypasses.
+//! `legacy_single_instance` is for isolated compatibility testing only; even on
+//! one instance the age-only sweep can misclassify a long request.
+
+use std::ffi::OsStr;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PendingRecoveryMode {
+    Disabled,
+    LegacySingleInstance,
+}
+
+impl PendingRecoveryMode {
+    pub(crate) fn from_env() -> Result<Self, &'static str> {
+        Self::parse(std::env::var_os("PENDING_LOG_RECOVERY_MODE").as_deref())
+    }
+
+    fn parse(value: Option<&OsStr>) -> Result<Self, &'static str> {
+        match value {
+            None => Ok(Self::Disabled),
+            Some(value) if value == "disabled" => Ok(Self::Disabled),
+            Some(value) if value == "legacy_single_instance" => Ok(Self::LegacySingleInstance),
+            // Don't echo arbitrary environment values in logs.
+            _ => Err(
+                "PENDING_LOG_RECOVERY_MODE must be disabled or legacy_single_instance"
+            ),
+        }
+    }
+
+    pub(crate) fn allows_legacy_sweeps(self) -> bool {
+        self == Self::LegacySingleInstance
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_to_no_shared_database_sweep() {
+        assert!(!PendingRecoveryMode::parse(None).unwrap().allows_legacy_sweeps());
+        assert!(!PendingRecoveryMode::parse(Some(OsStr::new("disabled")))
+            .unwrap()
+            .allows_legacy_sweeps());
+    }
+
+    #[test]
+    fn legacy_sweeps_require_explicit_exact_opt_in() {
+        assert!(PendingRecoveryMode::parse(Some(OsStr::new("legacy_single_instance")))
+            .unwrap()
+            .allows_legacy_sweeps());
+        for invalid in ["", "true", "ha", "single_instance", " legacy_single_instance "] {
+            assert!(PendingRecoveryMode::parse(Some(OsStr::new(invalid))).is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_input_is_not_treated_as_unset() {
+        use std::os::unix::ffi::OsStrExt;
+        assert!(PendingRecoveryMode::parse(Some(OsStr::from_bytes(&[0xff]))).is_err());
+    }
+}

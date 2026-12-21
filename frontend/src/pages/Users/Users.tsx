@@ -275,24 +275,40 @@ const Users: React.FC = () => {
   const [walletTimeFilter, setWalletTimeFilter] = useState<'all' | 'month'>(() => {
     return (localStorage.getItem('walletTimeFilter') as 'all' | 'month') || 'month';
   });
-  const [monthConsumptionMap, setMonthConsumptionMap] = useState<Record<string, { system_cost: number; gift_cost: number }>>({});
+  const [monthConsumptionMap, setMonthConsumptionMap] = useState<Record<string, { system_cost: number; gift_cost: number }> | null>(null);
+  const [monthNotice, setMonthNotice] = useState('');
+  const monthFor = (id: string) => walletTimeFilter !== 'month' ? undefined
+    : monthConsumptionMap === null ? null : monthConsumptionMap[id] ?? { system_cost: 0, gift_cost: 0 };
 
   useEffect(() => {
+    setMonthConsumptionMap(null);
+    setMonthNotice('');
     if (users.length === 0 || walletTimeFilter !== 'month') {
-      setMonthConsumptionMap({});
       return;
     }
+    const controller = new AbortController();
+    const { signal } = controller;
+    setMonthNotice('正在查询本月消费…');
     const userIds = users.map(u => u.id);
     request.post('/users/consumption/stats_batch', {
       user_ids: userIds,
       start_date: toAbsoluteDateParam(dayjs().startOf('month')),
       end_date: toAbsoluteDateParam(dayjs().endOf('month'), true),
-    }, { skipErrorHandler: true } as any).then((res: any) => {
-      setMonthConsumptionMap(res || {});
-    }).catch((e) => {
-      console.error('Failed to fetch month consumption stats', e);
-      setMonthConsumptionMap({});
+    }, { skipErrorHandler: true, signal, headers: { 'X-Stats-Meta': '1' } } as any).then((res: any) => {
+      if (signal.aborted) return;
+      const { _stats_meta: meta, ...amounts } = res;
+      if (meta?.state === 'unavailable') {
+        setMonthNotice('本月消费统计暂不可用，请稍后再查。');
+        return;
+      }
+      setMonthConsumptionMap(amounts);
+      setMonthNotice(meta?.as_of
+        ? (meta.state === 'cached' ? '本月消费缓存截至 ' : '本月消费统计截至 ') + formatApiDateTime(meta.as_of)
+        : '');
+    }).catch(() => {
+      if (!signal.aborted) setMonthNotice('本月消费统计暂不可用，请稍后再查。');
     });
+    return () => controller.abort();
   }, [walletTimeFilter, users]);
 
   const [columnsWidths, setColumnsWidths] = useState<Record<string, number>>({
@@ -544,12 +560,13 @@ const Users: React.FC = () => {
       });
       result = [...withCredit, ...noCredit];
     } else if (listSort === 'consumption_desc' || listSort === 'consumption_asc') {
+      if (walletTimeFilter === 'month' && monthConsumptionMap === null) return result;
       result = [...result].sort((a, b) => {
         const costA = walletTimeFilter === 'month'
-          ? (monthConsumptionMap[a.id]?.system_cost || 0)
+          ? (monthConsumptionMap?.[a.id]?.system_cost || 0)
           : (a.used_quota || 0);
         const costB = walletTimeFilter === 'month'
-          ? (monthConsumptionMap[b.id]?.system_cost || 0)
+          ? (monthConsumptionMap?.[b.id]?.system_cost || 0)
           : (b.used_quota || 0);
         return listSort === 'consumption_desc' ? costB - costA : costA - costB;
       });
@@ -1044,7 +1061,7 @@ const Users: React.FC = () => {
           width={140} 
           gap={20} 
           showConsumption
-          monthConsumption={walletTimeFilter === 'month' ? (monthConsumptionMap[record.id] || { system_cost: 0, gift_cost: 0 }) : undefined}
+          monthConsumption={monthFor(record.id)}
         />
       ),
     },
@@ -1176,6 +1193,9 @@ const Users: React.FC = () => {
         </Space>
       </div>
 
+      {walletTimeFilter === 'month' && monthNotice && (
+        <div role="status" style={{ marginBottom: 8 }}><Text type="secondary">{monthNotice}</Text></div>
+      )}
       {screens.xs ? (
         <MobileCardList
           dataSource={displayedUsers}
@@ -1272,7 +1292,7 @@ const Users: React.FC = () => {
                     record={record} 
                     onWalletClick={openWalletDetail} 
                     showConsumption
-                    monthConsumption={walletTimeFilter === 'month' ? (monthConsumptionMap[record.id] || { system_cost: 0, gift_cost: 0 }) : undefined}
+                    monthConsumption={monthFor(record.id)}
                     gap={12}
                   />
                 </div>
