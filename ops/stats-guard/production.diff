@@ -1,0 +1,708 @@
+--- a/backend/src/main.rs
++++ b/backend/src/main.rs
+@@ -59,66 +59,37 @@
+     pub user_limits: relay::user_limits::UserLimitsCache,
+ }
+
++mod report_guard;
++
++// Dedicated build. No HTTP relay, cron, billing worker, recovery, or migration.
+ #[tokio::main]
+ async fn main() -> anyhow::Result<()> {
+-    dotenvy::dotenv().ok();
+-    // timesystem：进程级锁定 UTC+0（须早于任何 Local/日志时区依赖）
+     time_system::enforce_process_utc();
+-    // 关于页运行时「启动时间」锚点
+-    services::runtime_info::mark_process_start();
+-
+-    // 1. 初始化控制台标准输出写入器
+-    let (non_blocking_stdout, _stdout_guard) = tracing_appender::non_blocking(std::io::stdout());
+-    let stdout_layer = tracing_subscriber::fmt::layer().with_writer(non_blocking_stdout);
+-
+-    // 2. 根据是否存在 LOG_DIR 环境变量，动态判断是否开启按天滚动文件写入
+-    let mut file_layer = None;
+-    let mut _file_guard = None;
+-
+-    if let Ok(log_dir) = std::env::var("LOG_DIR") {
+-        let file_appender = tracing_appender::rolling::daily(&log_dir, "app.log");
+-        let (non_blocking_file, guard) = tracing_appender::non_blocking(file_appender);
+-        _file_guard = Some(guard);
+-
+-        file_layer = Some(
+-            tracing_subscriber::fmt::layer()
+-                .with_writer(non_blocking_file)
+-                .with_ansi(false),
+-        );
+-    }
+-
+-    // 3. 配置过滤器与组合 Layer
+-    use tracing_subscriber::prelude::*;
+-    use tracing_subscriber::EnvFilter;
+-
+-    let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+-
+-    tracing_subscriber::registry()
+-        .with(env_filter)
+-        .with(stdout_layer)
+-        .with(file_layer)
+-        .init();
+-
+-    // Validate before any database connection, migrations, or shared-state writes.
+-    let recovery_mode = pending_recovery_mode::PendingRecoveryMode::from_env()
+-        .map_err(anyhow::Error::msg)?;
++    tracing_subscriber::fmt().with_max_level(tracing::Level::INFO).init();
+     let config_data = AppConfig::from_env();
+-    let database = Database::new(&config_data.database_url).await?;
+-    database.run_migrations().await?;
+-
+-    // 同步 REGISTER_ENABLED 环境变量到数据库设置
+-    sync_registration_settings(&database, config_data.register_enabled).await?;
+-
+-    // 优雅关闭信号广播通道：所有后台任务监听此信号，收到后完成当前工作并退出
+-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+-
+-    // 计费 MPSC Worker：与 shutdown 联动，退出前排空管道再刷库
+-    let billing_pipeline = relay::billing_pipeline::BillingPipelineHandle::start(
+-        database.clone(),
+-        shutdown_rx.clone(),
+-    );
+-    let billing_ingress = billing_pipeline.ingress();
+-
++    anyhow::ensure!(config_data.host == "127.0.0.1" && config_data.port == 39621);
++    anyhow::ensure!(std::env::var("JWT_SECRET").ok().as_deref() == Some(config_data.jwt_secret.as_str()));
++    anyhow::ensure!(std::env::var("DATABASE_URL").ok().as_deref() == Some(config_data.database_url.as_str()));
++    anyhow::ensure!(std::env::var("CORS_ORIGINS").unwrap_or_default().trim().is_empty());
++    let mut url = config_data.database_url.clone();
++    if !url.contains("sslmode=") {
++        url.push(if url.contains('?') { '&' } else { '?' });
++        url.push_str("sslmode=disable");
++    }
++    let opts:sqlx::postgres::PgConnectOptions = url.parse()?;
++    let pool = sqlx::postgres::PgPoolOptions::new()
++        .max_connections(3).min_connections(0)
++        .acquire_timeout(std::time::Duration::from_secs(2))
++        .after_connect(|conn,_| Box::pin(async move {
++            for statement in ["SET default_transaction_read_only=on", "SET TIME ZONE 'UTC'", "SET statement_timeout='2500ms'", "SET lock_timeout='300ms'", "SET idle_in_transaction_session_timeout='4s'", "SET max_parallel_workers_per_gather=0", "SET jit=off"] {
++                sqlx::query(statement).execute(&mut *conn).await?;
++            }
++            Ok(())
++        })).connect_with(opts.application_name("tb-stats-guard-v1")).await?;
++    let ro: String=sqlx::query_scalar("SHOW transaction_read_only").fetch_one(&pool).await?;
++    anyhow::ensure!(ro=="on");
++    let database = Database { pool };
++    let billing_ingress = relay::billing_pipeline::BillingIngress::disabled();
+     let state = Arc::new(AppState {
+         db: database,
+         config: config_data.clone(),
+@@ -141,245 +112,9 @@
+         billing_ingress,
+         user_limits: relay::user_limits::UserLimitsCache::new(),
+     });
+-
+-    let mut bg_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+-
+-    // Retain legacy sweeps for isolated compatibility testing only.
+-    // Disabled mode requires a separate, owner-safe orphan reconciliation path.
+-    if recovery_mode.allows_legacy_sweeps() {
+-        tracing::warn!("[PendingRecovery] legacy sweeps enabled; do not use on a shared database");
+-        relay::proxy::recover_interrupted_logs(&state).await;
+-    } else {
+-        tracing::info!("[PendingRecovery] unscoped startup and age-only sweeps are disabled");
+-    }
+-
+-    // 启动时预热：从数据库加载火山方舟视频监控的调试日志开关状态
+-    #[cfg(feature = "commercial_plugins")]
+-    crate::services::volc_ark_monitor::load_debug_log_config(&state).await;
+-
+-    // 2. 异步加载高可用配置
+-    bg_handles.push({
+-        let state_clone = state.clone();
+-        tokio::spawn(async move {
+-            if let Err(e) = state_clone.load_ha_configs().await {
+-                tracing::error!("加载高可用插件配置失败: {}", e);
+-            }
+-        })
+-    });
+-
+-    // 3. 启动后台异步任务轮询器（周期见 RelaySettings.poll_tick_secs，缓存；检查未结算视频/图片任务）
+-    bg_handles.push(relay::task::start(state.clone(), shutdown_rx.clone()));
+-
+-    // 4. 实时指标冷用户清理（每 5 分钟，空闲 >1h 剔除）
+-    bg_handles.push(tokio::spawn(middleware::live_metrics::run_cleanup_loop(
+-        shutdown_rx.clone(),
+-    )));
+-
+-    // 4b. 看板缓存 TTL 清理（每 5 分钟，条目 >30min 剔除）
+-    bg_handles.push(tokio::spawn(
+-        api::dashboard::run_dashboard_cache_cleanup_loop(state.clone(), shutdown_rx.clone()),
+-    ));
+-
+-    bg_handles.push(spawn_cron_task(
+-        state.clone(),
+-        shutdown_rx.clone(),
+-        60,
+-        "UpstreamRateSync",
+-        |s| async move {
+-            api::channel_configs::run_upstream_rate_sync_tick(s).await;
+-        },
+-    ));
+-
+-    // This sweep is also unscoped and can close an active stream by age alone.
+-    if recovery_mode.allows_legacy_sweeps() {
+-        bg_handles.push(spawn_cron_task(
+-            state.clone(),
+-            shutdown_rx.clone(),
+-            300,
+-            "OrphanLogsCleanup",
+-            |s| async move {
+-                relay::proxy::cleanup_orphan_pending_logs(&s).await;
+-            },
+-        ));
+-    }
+-
+-    // 6. 每日维护（下一次 UTC 21:00 = 站点 05:00）：日志正文按 id 窗口三台分片清理，
+-    //    归档 / TOS 过期 / 火山素材保留清理由抢到协调者锁的一台执行
+-    bg_handles.push({
+-        let state_clone = state.clone();
+-        let mut rx = shutdown_rx.clone();
+-        tokio::spawn(async move {
+-            loop {
+-                let wait = duration_until_next_utc_hms(21, 0, 0);
+-                tokio::select! {
+-                    _ = tokio::time::sleep(wait) => {
+-                        run_daily_maintenance(&state_clone).await;
+-                    }
+-                    _ = rx.changed() => return,
+-                }
+-            }
+-        })
+-    });
+-
+-    // 7. 创作中心画布中断节点自动恢复（每 5 分钟；两版画布同 tick）
+-    #[cfg(feature = "commercial_plugins")]
+-    bg_handles.push(spawn_cron_task(
+-        state.clone(),
+-        shutdown_rx.clone(),
+-        300,
+-        "PlaygroundNodesCleanup",
+-        |s| async move {
+-            api::plugins::playground::cleanup_stale_playground_nodes(&s).await;
+-            api::plugins::playground_2026::cleanup_stale_playground_2026_nodes(&s).await;
+-        },
+-    ));
+-
+-    // 8. 启动时检查站点图标文件完整性，缺失则自动恢复（一次性任务）
+-    bg_handles.push({
+-        let state_clone = state.clone();
+-        tokio::spawn(async move {
+-            api::plugins::site_icons::auto_recover_on_startup(state_clone).await;
+-        })
+-    });
+-
+-    // 9. 启动时在后台静默执行历史数据回填落地（一次性任务）
+-    bg_handles.push({
+-        let state_clone = state.clone();
+-        tokio::spawn(async move {
+-            // 稍稍休眠几秒，给应用服务器充分启动的时间，再开始历史回填
+-            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+-            if let Err(e) =
+-                relay::usage_stats::backfill_usage_daily_stats_on_startup(&state_clone).await
+-            {
+-                tracing::error!(
+-                    "❌ [StartupBackfill] 启动初始化使用量每日统计表失败: {:?}",
+-                    e
+-                );
+-            }
+-        })
+-    });
+-
+-    // 10. 每日日志增量统计（睡到站点时区次日 00:00，避免每 5 分钟空转）
+-    bg_handles.push(tokio::spawn(relay::usage_stats::run_daily_stats_loop(
+-        state.clone(),
+-        shutdown_rx.clone(),
+-    )));
+-
+-    // 10b. 客户模型折扣预约生效：首轮即启动补跑，之后睡到站点时区次日 00:00。
+-    // 三台都会跑，靠 FOR UPDATE SKIP LOCKED + users 行锁 + status='pending' 判据保证不重复改写。
+-    bg_handles.push(tokio::spawn(api::user_discount_schedules::run_discount_schedule_loop(
+-        state.clone(),
+-        shutdown_rx.clone(),
+-    )));
+-
+-    // 11. 火山方舟视频监控：同步视频列表 + 分账账单 + 超额熔断（每 1 分钟）
+-    #[cfg(feature = "commercial_plugins")]
+-    bg_handles.push(spawn_cron_task(
+-        state.clone(),
+-        shutdown_rx.clone(),
+-        60,
+-        "VolcArkMonitorSync",
+-        |s| async move {
+-            if let Err(e) = services::volc_ark_monitor::run_sync(s).await {
+-                tracing::error!("❌ [CronArkMonitor] 火山方舟视频监控同步失败: {:?}", e);
+-            }
+-        },
+-    ));
+-
+-    let assets_dir = config_data.assets_dir.clone();
+-    let portal_dir = config_data.portal_dir.clone();
+-    let portal_pro_dir = config_data.portal_pro_dir.clone();
+-    // 确保 portal 目录存在
+-    std::fs::create_dir_all(&portal_dir).ok();
+-    std::fs::create_dir_all(&portal_pro_dir).ok();
+-    // 确保 assets 目录存在
+-    std::fs::create_dir_all(&assets_dir).ok();
+-    let app = api::build_router(state.clone())
+-        .nest_service("/portal", tower_http::services::ServeDir::new(&portal_dir))
+-        .nest_service(
+-            "/portal-pro",
+-            tower_http::services::ServeDir::new(&portal_pro_dir),
+-        )
+-        .nest_service("/assets", tower_http::services::ServeDir::new(&assets_dir));
+-
+-    let addr = format!("{}:{}", config_data.host, config_data.port);
+-    eprintln!("⚙️ Binding server to {}", addr);
+-    let listener = tokio::net::TcpListener::bind(&addr).await?;
+-    tracing::info!("🚀 TokensByte server running at http://{}", addr);
+-    eprintln!(
+-        "✅ TokensByte server is now completely online at http://{} !",
+-        addr
+-    );
+-
+-    // 优雅关闭：仅显式 APP_ENV=dev|development 时秒退；默认按生产优雅 drain
+-    // 禁止用 CARGO_MANIFEST_DIR 推断（cargo run 注入会误伤生产）
+-    let is_dev = matches!(
+-        std::env::var("APP_ENV")
+-            .or_else(|_| std::env::var("RUN_MODE"))
+-            .unwrap_or_default()
+-            .to_ascii_lowercase()
+-            .as_str(),
+-        "dev" | "development"
+-    );
+-    if is_dev {
+-        tracing::warn!("⚡ APP_ENV=dev：关闭信号将秒退，跳过计费管道 drain（勿用于生产）");
+-        drop(billing_pipeline);
+-        let shutdown_signal_dev = async move {
+-            wait_for_shutdown_signal().await;
+-            tracing::info!("⚡ 开发环境收到关闭信号，强制秒退释放端口...");
+-            std::process::exit(0);
+-        };
+-
+-        tokio::select! {
+-            res = axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()) => {
+-                res?;
+-            }
+-            _ = shutdown_signal_dev => {}
+-        }
+-    } else {
+-        let shutdown_signal = async move {
+-            wait_for_shutdown_signal().await;
+-            tracing::info!("⏳ 收到关闭信号，停止接受新请求，等待进行中的任务完成...");
+-            let _ = shutdown_tx.send(true);
+-        };
+-
+-        let serve_future = axum::serve(
+-            listener,
+-            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+-        )
+-        .with_graceful_shutdown(shutdown_signal);
+-
+-        let mut serve_shutdown_rx = shutdown_rx.clone();
+-        tokio::select! {
+-            res = serve_future => {
+-                res?;
+-            }
+-            _ = async {
+-                while !*serve_shutdown_rx.borrow() {
+-                    if serve_shutdown_rx.changed().await.is_err() {
+-                        break;
+-                    }
+-                }
+-                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+-                tracing::warn!("⚠️ HTTP 服务未在 30 秒内优雅关闭，强制结束连接");
+-            } => {}
+-        }
+-
+-        // HTTP 服务已关闭，等待后台任务完成（包括正在轮询中的异步任务）
+-        tracing::info!("⏳ HTTP 连接已关闭，等待后台任务完成...");
+-        let wait_bg = async {
+-            for h in bg_handles {
+-                let _ = h.await;
+-            }
+-            // 计费管道：shutdown 已发出，Worker 排空 MPSC 剩余事件并刷库
+-            billing_pipeline.join().await;
+-        };
+-        match tokio::time::timeout(std::time::Duration::from_secs(30), wait_bg).await {
+-            Ok(_) => tracing::info!("✅ 所有后台任务已完成，服务安全退出"),
+-            Err(_) => tracing::warn!("⚠️ 部分后台任务未在 30 秒内完成，强制退出"),
+-        }
+-    }
+-
++    let listener=tokio::net::TcpListener::bind(("127.0.0.1",39621)).await?;
++    let app = api::report_router(state);
++    axum::serve(listener,app).with_graceful_shutdown(wait_for_shutdown_signal()).await?;
+     Ok(())
+ }
+
+--- /dev/null
++++ b/backend/src/report_guard.rs
+@@ -0,0 +1,61 @@
++use std::{collections::HashMap, sync::{Arc,LazyLock,Mutex}, time::{Instant,Duration},future::Future};
++use tokio::sync::{OnceCell,Semaphore};
++use sqlx::{Postgres,Transaction};
++use axum::http::HeaderMap;
++use crate::{db::Database,error::AppError};
++use serde_json::{json,Value};
++use sha2::{Digest,Sha256};
++
++type Entry = Arc<OnceCell<Sample>>;
++struct Sample { data:Option<Value>, as_of:String, at:Instant }
++static CACHE: LazyLock<Mutex<HashMap<[u8;32],Entry>>> = LazyLock::new(Default::default);
++static LOCAL:Semaphore=Semaphore::const_new(1);
++pub fn wants_meta(h:&HeaderMap)->bool{
++    h.get("x-stats-meta").and_then(|v|v.to_str().ok())==Some("1")
++}
++pub fn busy()->AppError{
++    AppError::TooManyRequests("统计暂不可用，请缩小日期范围或稍后重试".to_owned())
++}
++pub fn key(input:impl serde::Serialize)->Result<[u8;32], AppError>{
++    Ok(Sha256::digest(serde_json::to_vec(&input)?).into())
++}
++pub type Tx=Transaction<'static,Postgres>;
++pub async fn run<F,Fut>(db:&Database,key:[u8;32],fetch:F)->(Option<Value>,Value)
++where F: FnOnce(Tx)->Fut, Fut:Future<Output=Result<(Tx,Value),sqlx::Error>> {
++    let unavailable=json!({"state":"unavailable","as_of":null,"exact_total":false});
++    let cell={
++        let mut cache=CACHE.lock().unwrap_or_else(|e|e.into_inner());
++        cache.retain(|_,c| c.get().map_or(Arc::strong_count(c)>1, |s| s.at.elapsed()<Duration::from_secs(if s.data.is_some(){45}else{4})));
++        if cache.len()>=256 && !cache.contains_key(&key) {
++            if let Some(k)=cache.iter().filter_map(|(k,c)|c.get().map(|s|(*k,s.at))).min_by_key(|x|x.1).map(|x|x.0) {
++                cache.remove(&k);
++            } else {return (None,unavailable)}
++        }
++        cache.entry(key).or_default().clone()
++    };
++    let mut leader=false;
++    let sample=cell.get_or_init(||async {
++        leader=true;
++        let as_of=chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true);
++        let work=async {
++            let Ok(_permit)=LOCAL.try_acquire() else {return Ok(None)};
++            let mut tx=db.pool.begin().await?;
++            // Transaction-only, nonblocking cluster gate shared by both reports.
++            let acquired:bool=sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(1413632850, 20261221)").fetch_one(&mut *tx).await?;
++            if !acquired {tx.rollback().await?;return Ok(None);}
++            let (tx,v)=fetch(tx).await?;
++            tx.commit().await?;
++            Ok::<_,sqlx::Error>(Some(v))
++        };
++        let data=match tokio::time::timeout(Duration::from_secs(4),work).await {
++            Ok(Ok(data))=>data,
++            Ok(Err(e))=>{tracing::warn!("report unavailable sqlstate={:?}",e.as_database_error().and_then(|e|e.code()));None}
++            Err(_)=>{tracing::warn!("report time budget reached");None}
++        };
++        Sample{data,at:Instant::now(),as_of}
++    }).await;
++    match sample.data.as_ref(){
++        Some(data)=>(Some(data.clone()),json!({"state":if leader{"fresh"}else{"cached"},"as_of":sample.as_of,"exact_total":true})),
++        None=>(None,unavailable)
++    }
++}
+--- a/backend/src/api/mod.rs
++++ b/backend/src/api/mod.rs
+@@ -43,6 +43,20 @@
+ pub mod users;
+ pub mod user_discount_schedules;
+ pub mod user_models;
++
++pub fn report_router(state: Arc<AppState>) -> Router {
++    let admin = Router::new()
++        .route("/api/v1/users/consumption/stats_batch", post(users::get_consumption_stats_batch))
++        .route_layer(axum_middleware::from_fn(admin_middleware));
++    Router::new()
++        .route("/api/v1/logs", get(logs::list_logs))
++        .merge(admin)
++        .route_layer(axum_middleware::from_fn_with_state(state.clone(), auth_middleware))
++        .route("/api/health", get(|| async { "OK" }))
++        .with_state(state)
++        .layer(tower_http::cors::CorsLayer::new().allow_headers(tower_http::cors::Any).allow_methods(tower_http::cors::Any))
++        .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
++}
+
+ pub fn build_router(state: Arc<AppState>) -> Router {
+     // 1. Management APIs (Admin/User UI)
+--- a/backend/src/api/logs.rs
++++ b/backend/src/api/logs.rs
+@@ -337,43 +337,31 @@
+ ) -> Result<i64, sqlx::Error> {
+     let sql = db.format_query(&format!("SELECT COUNT(*) FROM logs l{}", where_clause));
+     let mut q = sqlx::query_scalar::<_, i64>(&sql);
+-    for v in binds {
+-        q = q.bind(v);
+-    }
+-    q.fetch_one(&db.pool).await
+-}
+-
+-/// COUNT + 汇总一次扫描（条件相同时替代并行两次全表聚合）
+-async fn fetch_logs_count_and_stats(
+-    db: &crate::db::Database,
+-    where_clause: &str,
+-    binds: &[String],
+-) -> Result<(i64, f64, i64, i64, f64), sqlx::Error> {
+-    let sql = db.format_query(&format!(
+-        "SELECT COUNT(*)::bigint, \
+-         COALESCE(SUM(l.cost), 0.0), \
+-         COUNT(CASE WHEN l.status_code >= 200 AND l.status_code < 400 THEN 1 END), \
+-         COUNT(CASE WHEN l.status_code >= 400 OR l.status_code < 200 THEN 1 END), \
+-         COALESCE(SUM(l.pre_deduct_gift), 0.0) \
+-         FROM logs l{}",
+-        where_clause
+-    ));
+-    let mut q = sqlx::query_as::<_, (i64, f64, i64, i64, f64)>(&sql);
+     for v in binds {
+         q = q.bind(v);
+     }
+     q.fetch_one(&db.pool).await
+ }
+
+-async fn fetch_logs_stats(
+-    db: &crate::db::Database,
+-    where_clause: &str,
+-    binds: &[String],
+-) -> (f64, i64, i64, f64) {
+-    match fetch_logs_count_and_stats(db, where_clause, binds).await {
+-        Ok((_, cost, ok, fail, gift)) => (cost, ok, fail, gift),
+-        Err(_) => (0.0, 0, 0, 0.0),
++// One read-only transaction for both facts; no competing COUNT scan.
++async fn guarded_stats(db:&crate::db::Database,mut tx:crate::report_guard::Tx,
++    clause:&str,binds:&[String],extra:Option<&(String,Vec<String>)>)
++    -> Result<(crate::report_guard::Tx,serde_json::Value),sqlx::Error>{
++    let (where_clause,args)=extra.map_or((clause,binds),|(c,a)|(c.as_str(),a.as_slice()));
++    let sql=db.format_query(&format!("SELECT COUNT(*)::bigint, COALESCE(SUM(l.cost),0.0),
++        COUNT(CASE WHEN l.status_code>=200 AND l.status_code<400 THEN 1 END),
++        COUNT(CASE WHEN l.status_code>=400 OR l.status_code<200 THEN 1 END),
++        COALESCE(SUM(l.pre_deduct_gift),0.0) FROM logs l{where_clause}"));
++    let mut q=sqlx::query_as::<_,(i64,f64,i64,i64,f64)>(&sql);
++    for v in args{q=q.bind(v);}
++    let (mut n,cost,ok,fail,gift)=q.fetch_one(&mut *tx).await?;
++    if extra.is_some(){
++        let sql=db.format_query(&format!("SELECT COUNT(*) FROM logs l{clause}"));
++        let mut q=sqlx::query_scalar::<_,i64>(&sql);
++        for v in binds {q=q.bind(v);}
++        n=q.fetch_one(&mut *tx).await?;
+     }
++    Ok((tx,serde_json::json!([n,cost,ok,fail,gift])))
+ }
+
+ async fn fetch_logs_list_rows(
+@@ -438,11 +426,12 @@
+ pub async fn list_logs(
+     State(state): State<Arc<AppState>>,
+     Extension(claims): Extension<auth::Claims>,
++    headers:axum::http::HeaderMap,
+     Query(query): Query<LogQuery>,
+-) -> AppResult<Json<LogListResponse>> {
++) -> AppResult<Response> {
+     let page = query.page.unwrap_or(1).max(1);
+-    let per_page = query.per_page.unwrap_or(20).min(100);
+-    let offset = (page - 1) * per_page;
++    let per_page = query.per_page.unwrap_or(20).clamp(1,100);
++    let offset = (page-1).checked_mul(per_page).ok_or_else(|| AppError::BadRequest("页码超出范围".into()))?;
+
+     let mut q = query.clone();
+     let allowed_target_user = resolve_log_query_scope(&state.db, &claims, &mut q).await?;
+@@ -455,76 +444,31 @@
+     } else {
+         None
+     };
+-    let (stats_where, stats_binds) = match &stats_owned {
+-        Some((w, b)) => (w.as_str(), b.as_slice()),
+-        None => (where_clause.as_str(), binds.as_slice()),
+-    };
+-
+-    let data_sql = state.db.format_query(&deferred_join_page_sql(
+-        LOGS_LIST_SELECT,
+-        LOGS_LIST_JOINS,
+-        &where_clause,
+-        per_page,
+-        offset,
+-    ));
+-    let binds_data = binds.clone();
+-    let db = state.db.clone();
+-    let stats_where_owned = stats_where.to_string();
+-    let stats_binds_owned = stats_binds.to_vec();
+-
+-    // 有显式日期时 COUNT 与汇总 WHERE 相同 → 合并为一次扫描；无日期时汇总仍限近 30 天，与分页 total 分离
+-    let (total, mut logs, total_cost, success_count, fail_count, total_gift_cost) =
+-        if stats_owned.is_none() {
+-            let (agg_res, logs_res) = tokio::join!(
+-                fetch_logs_count_and_stats(&state.db, &where_clause, &binds),
+-                fetch_logs_list_rows(&db, &data_sql, &binds_data),
+-            );
+-            let (total, total_cost, success_count, fail_count, total_gift_cost) = agg_res?;
+-            (
+-                total,
+-                logs_res?,
+-                total_cost,
+-                success_count,
+-                fail_count,
+-                total_gift_cost,
+-            )
+-        } else {
+-            let (total_res, logs_res, stats) = tokio::join!(
+-                fetch_logs_count(&state.db, &where_clause, &binds),
+-                fetch_logs_list_rows(&db, &data_sql, &binds_data),
+-                fetch_logs_stats(&state.db, &stats_where_owned, &stats_binds_owned),
+-            );
+-            let (total_cost, success_count, fail_count, total_gift_cost) = stats;
+-            (
+-                total_res?,
+-                logs_res?,
+-                total_cost,
+-                success_count,
+-                fail_count,
+-                total_gift_cost,
+-            )
+-        };
+-
+-    let mut allow_details = true;
+-    if claims.role != "admin" {
+-        allow_details = user_allow_view_log_details(&state.db, &claims.sub).await?;
+-        for log in &mut logs {
+-            redact_request_log_for_user(log);
+-        }
++    let key=crate::report_guard::key(("logs",&claims.sub,&claims.role,allowed_target_user,&where_clause,&binds,&stats_owned))?;
++    let sql=state.db.format_query(&deferred_join_page_sql(LOGS_LIST_SELECT,LOGS_LIST_JOINS,&where_clause,per_page+1,offset));
++    let mut logs=fetch_logs_list_rows(&state.db,&sql,&binds).await.map_err(|_|crate::report_guard::busy())?;
++    let lower_bound=offset.saturating_add(logs.len() as i64);
++    logs.truncate(per_page as usize);
++    let mut allow_details=true;
++    if claims.role!="admin" {
++        allow_details=user_allow_view_log_details(&state.db,&claims.sub).await?;
++        for log in &mut logs {redact_request_log_for_user(log);}
+     }
+-
+-    let total_system_cost = total_cost - total_gift_cost;
+-
+-    Ok(Json(LogListResponse {
+-        data: logs,
+-        total,
+-        allow_details,
+-        total_cost,
+-        success_count,
+-        fail_count,
+-        total_system_cost: Some(total_system_cost),
+-        total_gift_cost: Some(total_gift_cost),
+-    }))
++    let (stats,mut meta)=crate::report_guard::run(&state.db,key,|tx|guarded_stats(&state.db,tx,&where_clause,&binds,stats_owned.as_ref())).await;
++    let rich=crate::report_guard::wants_meta(&headers);
++    let mut result=if let Some(data)=stats {
++        let (total,total_cost,success_count,fail_count,gift):(i64,f64,i64,i64,f64)=serde_json::from_value(data)?;
++        let lower=if logs.is_empty(){0}else{lower_bound};
++        if total<lower {meta["exact_total"]=false.into();}
++        serde_json::to_value(LogListResponse{data:logs,total:total.max(lower),allow_details,total_cost,success_count,fail_count,
++            total_system_cost:Some(total_cost-gift),total_gift_cost:Some(gift)})?
++    } else if rich {
++        serde_json::json!({"data":logs,"total":lower_bound,"allow_details":allow_details,
++            "total_cost":null,"success_count":null,"fail_count":null,"total_system_cost":null,"total_gift_cost":null})
++    } else {return Err(crate::report_guard::busy())};
++    let when=meta["as_of"].as_str().unwrap_or("unavailable").to_owned();
++    if rich {result["_stats_meta"]=meta;}
++    Ok(([("x-stats-as-of",when.as_str()),("cache-control","private, no-store")],Json(result)).into_response())
+ }
+
+ /// 按需拉取单条日志的请求/响应大字段（列表接口已剥离）
+--- a/backend/src/api/users.rs
++++ b/backend/src/api/users.rs
+@@ -1101,16 +1101,12 @@
+ /// 历史天走 usage_daily_stats，今日及碎片段走 logs，与财务/明细口径一致。
+ pub async fn query_consumption_stats_batch(
+     state: &AppState,
++    mut tx:crate::report_guard::Tx,
++    tz:chrono_tz::Tz,
+     user_ids: &[String],
+     start_date: Option<&str>,
+     end_date: Option<&str>,
+-) -> AppResult<HashMap<String, ConsumptionStatsBatchItem>> {
+-    if user_ids.is_empty() {
+-        return Ok(HashMap::new());
+-    }
+-
+-    let site_tz = crate::relay::relay_settings::get_cached_site_timezone(&state.db).await;
+-    let tz: chrono_tz::Tz = site_tz.parse().unwrap_or(chrono_tz::Asia::Shanghai);
++) -> Result<(crate::report_guard::Tx,serde_json::Value),sqlx::Error> {
+     let slices =
+         crate::api::date_helper::calculate_query_slices(start_date, end_date, tz);
+
+@@ -1147,7 +1143,7 @@
+         query = query
+             .bind(slices.hist_start_date)
+             .bind(slices.hist_end_date);
+-        let rows = query.fetch_all(&state.db.pool).await?;
++        let rows = query.fetch_all(&mut *tx).await?;
+         for row in rows {
+             merge_row(&mut result, row);
+         }
+@@ -1170,26 +1166,37 @@
+             query = query.bind(id);
+         }
+         query = query.bind(&r_slice.start).bind(&r_slice.end);
+-        let rows = query.fetch_all(&state.db.pool).await?;
++        let rows = query.fetch_all(&mut *tx).await?;
+         for row in rows {
+             merge_row(&mut result, row);
+         }
+     }
+
+-    Ok(result)
++    Ok((tx,serde_json::json!(result)))
+ }
+
+ /// 管理后台：批量查询用户消费合计。
+ pub async fn get_consumption_stats_batch(
+-    State(state): State<Arc<AppState>>,
+-    Json(req): Json<ConsumptionStatsBatchRequest>,
+-) -> AppResult<Json<HashMap<String, ConsumptionStatsBatchItem>>> {
+-    let result = query_consumption_stats_batch(
+-        &state,
+-        &req.user_ids,
+-        req.start_date.as_deref(),
+-        req.end_date.as_deref(),
+-    )
+-    .await?;
+-    Ok(Json(result))
++    State(state):State<Arc<AppState>>,
++    axum::Extension(claims):axum::Extension<auth::Claims>,
++    headers:axum::http::HeaderMap,
++    Json(mut req):Json<ConsumptionStatsBatchRequest>,
++)->AppResult<axum::response::Response>{
++    use axum::response::IntoResponse;
++    req.user_ids.sort();
++    req.user_ids.dedup();
++    if req.user_ids.len()>2000 || req.user_ids.iter().any(|v|v.len()>128||v=="_stats_meta"){
++        return Err(AppError::BadRequest("用户批次过大或无效".into()));
++    }
++    if req.user_ids.is_empty(){return Ok(Json(serde_json::json!({})).into_response());}
++    let zone=crate::relay::relay_settings::get_cached_site_timezone(&state.db).await;
++    let tz=zone.parse().unwrap_or(chrono_tz::Asia::Shanghai);
++    let key=crate::report_guard::key(("batch",&claims.sub,&claims.role,&req.user_ids,&req.start_date,&req.end_date,zone.as_ref(),chrono::Utc::now().with_timezone(&tz).date_naive()))?;
++    let (data,meta)=crate::report_guard::run(&state.db,key,|tx|query_consumption_stats_batch(&state,tx,tz,&req.user_ids,req.start_date.as_deref(),req.end_date.as_deref())).await;
++    let rich=crate::report_guard::wants_meta(&headers);
++    if data.is_none() && !rich{return Err(crate::report_guard::busy())}
++    let mut result=data.unwrap_or_else(||serde_json::json!({}));
++    let when=meta["as_of"].as_str().unwrap_or("unavailable").to_owned();
++    if rich{result["_stats_meta"]=meta;}
++    Ok(([("x-stats-as-of",when.as_str()),("cache-control","private, no-store")],Json(result)).into_response())
+ }
+--- a/backend/src/relay/billing_pipeline.rs
++++ b/backend/src/relay/billing_pipeline.rs
+@@ -50,6 +50,10 @@
+ }
+
+ impl BillingIngress {
++    pub(crate) fn disabled() -> Self {
++        let (tx, _rx) = mpsc::channel(1);
++        Self { tx, closed: Arc::new(AtomicBool::new(true)) }
++    }
+     pub fn try_enqueue(&self, event: ConsumeEvent) -> bool {
+         if self.closed.load(Ordering::Acquire) {
+             return false;
