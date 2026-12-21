@@ -726,28 +726,10 @@ pub async fn task_status(
         store_body = cascade_combine_stages(&s1_json, &store_body);
     }
 
-    // 终态：清理级联 plugin_tag 敏感字段
-    if task_status == "succeeded" || task_status == "failed" {
-        let mut tag = Some(log.plugin_tag.clone());
-        if cascade_scrub_plugin_tag_for_user(&mut tag) {
-            if let Some(t) = tag {
-                let _ = sqlx::query(
-                    &state
-                        .db
-                        .format_query("UPDATE logs SET plugin_tag = ? WHERE id = ?"),
-                )
-                .bind(&t)
-                .bind(log.id)
-                .execute(&state.db.pool)
-                .await;
-            }
-        }
-    }
-
-    match task_status.as_str() {
+    let committed = match task_status.as_str() {
         "succeeded" => {
             // 结算 CAS 同写终态 body，避免倍率 usage 被未结案重试再乘、或被 pending 覆盖
-            settle_success(
+            let done = settle_success(
                 &state,
                 log.id,
                 &log.model,
@@ -762,17 +744,20 @@ pub async fn task_status(
                 &resolved.res_mul,
             )
             .await;
-            crate::services::notification::spawn_low_balance_check(
-                Arc::clone(&state),
-                token.user_id.clone(),
-            );
-            tracing::info!(
-                "[TaskBilling] log_id={} 模型={} 阶段={} url={}",
-                log.id,
-                log.model,
-                cascade_stage,
-                url
-            );
+            if done {
+                crate::services::notification::spawn_low_balance_check(
+                    Arc::clone(&state),
+                    token.user_id.clone(),
+                );
+                tracing::info!(
+                    "[TaskBilling] log_id={} 模型={} 阶段={} url={}",
+                    log.id,
+                    log.model,
+                    cascade_stage,
+                    url
+                );
+            }
+            done
         }
         "failed" => {
             let err_text = proxy::extract_error_message(&store_body);
@@ -791,15 +776,18 @@ pub async fn task_status(
                 persist_open_poll_response(&state, log.id, &store_body, Some(&err_text)).await;
             }
             let status_code = proxy::infer_error_status_code_from_str(&store_body);
-            settle_failure(&state, log.id, &url, status_code, cascade_stage).await;
-            tracing::info!(
-                "[TaskRefund] log_id={} 模型={} 阶段={} url={} code={}",
-                log.id,
-                log.model,
-                cascade_stage,
-                url,
-                status_code
-            );
+            let done = settle_failure(&state, log.id, &url, status_code, cascade_stage).await;
+            if done {
+                tracing::info!(
+                    "[TaskRefund] log_id={} 模型={} 阶段={} url={} code={}",
+                    log.id,
+                    log.model,
+                    cascade_stage,
+                    url,
+                    status_code
+                );
+            }
+            done
         }
         _ => {
             // pending：仅未结案写中间态（S2 仍 combine 便于读）
@@ -809,6 +797,25 @@ pub async fn task_status(
                 store_body.clone()
             };
             persist_open_poll_response(&state, log.id, &body, None).await;
+            false
+        }
+    };
+
+    // 终态：清理级联 plugin_tag 敏感字段
+    if committed {
+        let mut tag = Some(log.plugin_tag.clone());
+        if cascade_scrub_plugin_tag_for_user(&mut tag) {
+            if let Some(t) = tag {
+                let _ = sqlx::query(
+                    &state
+                        .db
+                        .format_query("UPDATE logs SET plugin_tag = ? WHERE id = ? AND is_completed = 1"),
+                )
+                .bind(&t)
+                .bind(log.id)
+                .execute(&state.db.pool)
+                .await;
+            }
         }
     }
 
@@ -881,7 +888,7 @@ pub async fn task_status(
         force_json_task_id(&mut out, &task_id);
     }
     // S2 终态：转发客户端 callback
-    if cascade_stage == 2 && (task_status == "succeeded" || task_status == "failed") {
+    if cascade_stage == 2 && committed {
         super::vendor_callback::forward_official_to_client(&state, &log.plugin_tag, &out).await;
     }
     Ok(json_poll_response(out))
@@ -1308,7 +1315,7 @@ pub async fn sync_single_task(state: &Arc<AppState>, log_id: i64) -> anyhow::Res
             }
             store_body = cascade_combine_stages(&s1_json, &store_body);
         }
-        settle_success(
+        if !settle_success(
             state,
             log_id,
             &log.model,
@@ -1322,7 +1329,9 @@ pub async fn sync_single_task(state: &Arc<AppState>, log_id: i64) -> anyhow::Res
             db_model.as_ref(),
             &resolved.res_mul,
         )
-        .await;
+        .await {
+            return Ok("未提交或已由其他节点处理，等待账本确认".to_string());
+        }
         if !log.user_id.is_empty() {
             crate::services::notification::spawn_low_balance_check(
                 Arc::clone(state),
@@ -1355,7 +1364,9 @@ pub async fn sync_single_task(state: &Arc<AppState>, log_id: i64) -> anyhow::Res
         } else {
             persist_open_poll_response(state, log_id, &store_body, Some(&err_text)).await;
         }
-        settle_failure(state, log_id, &url, status, cascade_stage).await;
+        if !settle_failure(state, log_id, &url, status, cascade_stage).await {
+            return Ok("未提交或已由其他节点处理，等待账本确认".to_string());
+        }
     }
 
     // 清理级联 plugin_tag 敏感字段
@@ -1365,7 +1376,7 @@ pub async fn sync_single_task(state: &Arc<AppState>, log_id: i64) -> anyhow::Res
             let _ = sqlx::query(
                 &state
                     .db
-                    .format_query("UPDATE logs SET plugin_tag = ? WHERE id = ?"),
+                    .format_query("UPDATE logs SET plugin_tag = ? WHERE id = ? AND is_completed = 1"),
             )
             .bind(&t)
             .bind(log_id)
@@ -1402,7 +1413,7 @@ async fn settle_success(
     log_plugin_tag: &str,
     caller_model: Option<&crate::models::Model>,
     res_mul: &std::collections::HashMap<String, f64>,
-) {
+) -> bool {
     // 级联阶段二用量取自 stage1（成功路径 usage 已 × res_mul）
     let usage_str: String;
     let usage = if cascade_stage == 2 {
@@ -1433,15 +1444,19 @@ async fn settle_success(
         super::proxy::get_model_billing_rule(state, model_name, Some(&channel), db_model).await;
 
     // 获取原始预扣费、billing_detail、billing_features 及关联 ID（一次查询替代两次主键查询）
-    let log_data: Option<(f64, f64, String, Option<i64>, Option<i64>, Option<String>, String)> = sqlx::query_as(
+    let log_data = sqlx::query_as::<_, (f64, f64, String, Option<i64>, Option<i64>, Option<String>, String)>(
         &state.db.format_query("SELECT cost, pre_deduct_gift, user_id, token_id, channel_id, billing_detail, COALESCE(billing_features, '') FROM logs WHERE id = ?")
-    ).bind(log_id).fetch_optional(&state.db.pool).await.unwrap_or(None);
+    ).bind(log_id).fetch_one(&state.db.pool).await;
 
     let (mut pre_deduction, mut pre_deduct_gift, uid, token_id, channel_id, b_detail, bf_str) =
         match log_data {
-            Some(d) => d,
-            None => (0.0, 0.0, "".to_string(), None, None, None, String::new()),
+            Ok(d) => d,
+            Err(e) => {
+                tracing::error!("[Settlement] log_id={} 冻结凭证读取失败，保留原状态: {:?}", log_id, e);
+                return false;
+            }
         };
+    let expected = (pre_deduction, pre_deduct_gift, b_detail.as_deref());
 
     // 退款后重新成功：预扣费已退回用户，视为 0（全额从余额扣除）
     if b_detail.as_deref().map_or(false, |d| d.contains("退回")) {
@@ -1451,14 +1466,13 @@ async fn settle_success(
         pre_deduction = crate::money::round_money(pre_deduction);
         pre_deduct_gift = crate::money::round_money(pre_deduct_gift);
     }
-    let user_id = if uid.is_empty() { None } else { Some(uid) };
-
-    // 获取用户折扣上下文（复用 get_user_context，避免重复拼装 discount 查询）
-    let ctx = match user_id.as_deref() {
-        Some(uid) => proxy::get_user_context(state, uid)
-            .await
-            .unwrap_or_else(|_| proxy::UserContext::from_discounts(1.0, 0, None)),
-        None => proxy::UserContext::from_discounts(1.0, 0, None),
+    // 查询失败不能把折扣当作 1.0 或将空用户写入结算。保留冻结，交给后续轮询。
+    let ctx = match proxy::get_user_context(state, &uid).await {
+        Ok(ctx) => ctx,
+        Err(e) => {
+            tracing::error!("[Settlement] log_id={} 用户上下文读取失败，保留原状态: {:?}", log_id, e);
+            return false;
+        }
     };
 
     // 计费特征恢复：复用 build_poll_settlement_features 统一逻辑（内部已含 image_count 提取）
@@ -1523,12 +1537,11 @@ async fn settle_success(
         }
     }
 
-    let final_uid = user_id.as_deref().unwrap_or("");
     let updated_bf = serde_json::to_string(&features).ok();
-    execute_settlement_tx(
+    let committed = execute_settlement_tx(
         state,
         log_id,
-        final_uid,
+        &uid,
         token_id,
         channel_id,
         usage.prompt,
@@ -1539,8 +1552,12 @@ async fn settle_success(
         &detail,
         updated_bf.as_deref(),
         body,
+        expected,
     )
     .await;
+    if !committed {
+        return false;
+    }
     tracing::info!(
         "[TaskPoller Billing] log_id={} 模型={} 费用={:.6} 预扣={:.6} tok={}+{}={} 图={:?} url={}",
         log_id,
@@ -1553,6 +1570,7 @@ async fn settle_success(
         features.image_count,
         poll_url
     );
+    true
 }
 
 /// 任务失败：按预扣费钱包来源精准退还
@@ -1563,19 +1581,21 @@ pub(crate) async fn settle_failure(
     poll_url: &str,
     status_code: u16,
     cascade_stage: u8,
-) {
-    let log_data: Option<(f64, f64, String, Option<i64>, Option<i64>)> =
-        sqlx::query_as(&state.db.format_query(
+) -> bool {
+    let log_data =
+        sqlx::query_as::<_, (f64, f64, String, Option<i64>, Option<i64>)>(&state.db.format_query(
             "SELECT cost, pre_deduct_gift, user_id, token_id, channel_id FROM logs WHERE id = ?",
         ))
         .bind(log_id)
-        .fetch_optional(&state.db.pool)
-        .await
-        .unwrap_or(None);
+        .fetch_one(&state.db.pool)
+        .await;
 
     let (pre_deduction, pre_deduct_gift, uid, token_id, channel_id) = match log_data {
-        Some(d) => d,
-        None => (0.0, 0.0, "".to_string(), None, None),
+        Ok(d) => d,
+        Err(e) => {
+            tracing::error!("[Refund] log_id={} 冻结凭证读取失败，保留原状态: {:?}", log_id, e);
+            return false;
+        }
     };
 
     let detail = if cascade_stage == 2 {
@@ -1590,7 +1610,7 @@ pub(crate) async fn settle_failure(
         "失败（无冻结）"
     };
 
-    execute_refund_tx(
+    let committed = execute_refund_tx(
         state,
         log_id,
         &uid,
@@ -1602,6 +1622,9 @@ pub(crate) async fn settle_failure(
         status_code,
     )
     .await;
+    if !committed {
+        return false;
+    }
     tracing::info!(
         "[TaskPoller Failure] log_id={} 阶段={} 退款={:.6} url={} code={}",
         log_id,
@@ -1610,6 +1633,7 @@ pub(crate) async fn settle_failure(
         poll_url,
         status_code
     );
+    true
 }
 
 // ── 公共结算工具函数 ────────────────────────────────────────────
@@ -1703,20 +1727,22 @@ pub(super) async fn execute_settlement_tx(
     detail: &str,
     billing_features: Option<&str>,
     response_content: &str,
-) {
+    expected: (f64, f64, Option<&str>),
+) -> bool {
+    if user_id.is_empty() {
+        tracing::error!("[Settlement] log_id={} 缺少钱包凭证，保留原状态", log_id);
+        return false;
+    }
     let (settled_cost, apply_balance) = crate::money::settlement_delta(cost, pre_deduction);
-    // 时区解析与 slot 预热放在事务开始前：不得在持行锁的事务内借池第二条连接（12-03 池耗尽根因）
+    // 同钱包先排队，再借连接；持锁期间不做池外查询，额度缓存仅在提交后失效。
+    let permit = super::wallet_gate::enter(user_id).await;
     let tz_pair = if apply_balance != 0.0 {
         let site_tz = crate::relay::relay_settings::get_cached_site_timezone(&state.db).await;
-        let user_td = if let Some(tid) = token_id {
+        let user_td = if token_id.is_some() {
             let td = crate::api::date_helper::resolve_user_timedisplay_name(
                 &state.db, user_id, &site_tz,
             )
             .await;
-            state
-                .quota_memory
-                .warm_slot(&state.db, tid, &td, &super::quota_memory::neutral_limits())
-                .await;
             Some(td)
         } else {
             None
@@ -1731,11 +1757,15 @@ pub(super) async fn execute_settlement_tx(
             // 且排除用户已取消(499)的记录，防止取消后轮询到 succeeded 覆盖状态码
             // 同时将 status_code 恢复为 200（退款后重新成功场景需要从 400 恢复）
             // COALESCE(?, billing_features)：None 则保留原特征快照
-            let result = sqlx::query(&state.db.format_query(&format!(
+            // 对照读取时的原始金额（非舍入差额）及明细，防止并发退款后按过时凭证补扣。
+            let result = sqlx::query_scalar::<_, Option<i32>>(&state.db.format_query(&format!(
                 "UPDATE logs SET status_code = 200, prompt_tokens = ?, completion_tokens = ?, cached_tokens = 0, \
                  cost = ?, billing_detail = ?, billing_features = COALESCE(?, billing_features), \
                  error_message = NULL, response_content = ?, is_completed = 1, latency_ms = {latency} \
-                 WHERE id = ? AND (billing_detail LIKE '%冻结%' OR billing_detail LIKE '%退回%') AND status_code != 499",
+                 WHERE id = ? AND user_id = ? AND token_id IS NOT DISTINCT FROM ? AND channel_id IS NOT DISTINCT FROM ? \
+                 AND cost = ? AND pre_deduct_gift = ? AND billing_detail IS NOT DISTINCT FROM ? \
+                 AND ((is_completed = 0 AND billing_detail LIKE '%冻结%') OR billing_detail LIKE '%退回%') \
+                 AND status_code != 499 RETURNING channel_config_id",
                 latency = LATENCY_MS_SQL
             )))
             .bind(prompt_tokens)
@@ -1745,28 +1775,32 @@ pub(super) async fn execute_settlement_tx(
             .bind(billing_features)
             .bind(response_content)
             .bind(log_id)
-            .execute(&mut *tx)
+            .bind(user_id)
+            .bind(token_id)
+            .bind(channel_id)
+            .bind(expected.0)
+            .bind(expected.1)
+            .bind(expected.2)
+            .fetch_optional(&mut *tx)
             .await;
 
-            let affected = match &result {
-                Ok(r) => r.rows_affected(),
+            let cfg_id = match result {
+                Ok(Some(id)) => id,
+                Ok(None) => {
+                    let _ = tx.rollback().await;
+                    tracing::info!("[Settlement] log_id={} 已处理或凭证已变化，跳过", log_id);
+                    return false;
+                }
                 Err(e) => {
                     tracing::error!("[Settlement] 更新日志错误，事务回滚: {:?}", e);
                     let _ = tx.rollback().await;
-                    return;
+                    return false;
                 }
             };
 
-            if affected == 0 {
-                // 另一方已抢先结算，回滚事务避免重复扣费
-                let _ = tx.rollback().await;
-                tracing::info!("[Settlement] log_id={} 已结算，跳过", log_id);
-                return;
-            }
-
             // 更新用户账户余额、令牌配额和渠道配额，任一步骤失败都会导致整个事务回滚，确保计费落地一致性
             let res: Result<(), sqlx::Error> = async {
-                if apply_balance > 0.0 {
+                let wallet = if apply_balance > 0.0 {
                     sqlx::query(&state.db.format_query(
                         "UPDATE users SET \
                          balance = CASE WHEN gift_balance >= ? THEN balance ELSE balance - (? - gift_balance) END, \
@@ -1779,7 +1813,7 @@ pub(super) async fn execute_settlement_tx(
                     .bind(apply_balance).bind(apply_balance)
                     .bind(settled_cost)
                     .bind(user_id)
-                    .execute(&mut *tx).await?;
+                    .execute(&mut *tx).await?
                 } else if apply_balance < 0.0 {
                     let refund = -apply_balance;
                     let gift_cost = settled_cost.min(pre_deduct_gift);
@@ -1791,7 +1825,7 @@ pub(super) async fn execute_settlement_tx(
                          updated_at = CURRENT_TIMESTAMP WHERE id = ?"
                     )).bind(balance_refund).bind(gift_refund)
                     .bind(settled_cost).bind(gift_cost).bind(user_id)
-                    .execute(&mut *tx).await?;
+                    .execute(&mut *tx).await?
                 } else {
                     sqlx::query(&state.db.format_query(
                         "UPDATE users SET used_quota = used_quota + ?, gift_used_quota = gift_used_quota + ?, \
@@ -1801,7 +1835,10 @@ pub(super) async fn execute_settlement_tx(
                     .bind(settled_cost.min(pre_deduct_gift))
                     .bind(user_id)
                     .execute(&mut *tx)
-                    .await?;
+                    .await?
+                };
+                if wallet.rows_affected() != 1 {
+                    return Err(sqlx::Error::RowNotFound);
                 }
 
                 if let Some((site_tz, user_td)) = &tz_pair {
@@ -1825,14 +1862,6 @@ pub(super) async fn execute_settlement_tx(
                             .await?;
                         }
                     }
-                    // 从日志取上游预设 ID 以便同步累加/退回预设额度
-                    let cfg_id: Option<i32> = sqlx::query_scalar(
-                        &state.db.format_query("SELECT channel_config_id FROM logs WHERE id = ?")
-                    )
-                    .bind(log_id)
-                    .fetch_optional(&mut *tx)
-                    .await?
-                    .flatten();
                     if let Some(cfg_id) = cfg_id {
                         if cfg_id > 0 {
                             if apply_balance > 0.0 {
@@ -1855,10 +1884,13 @@ pub(super) async fn execute_settlement_tx(
             if let Err(e) = res {
                 tracing::error!("[Settlement] 更新余额或配额失败，事务回滚: {:?}", e);
                 let _ = tx.rollback().await;
+                false
             } else {
                 if let Err(e) = tx.commit().await {
                     tracing::error!("[Settlement] 提交事务失败: {:?}", e);
+                    false
                 } else {
+                    drop(permit);
                     tracing::info!(
                         "[Settlement] log_id={}, cost={:.6}, applied={:.6}",
                         log_id,
@@ -1889,11 +1921,13 @@ pub(super) async fn execute_settlement_tx(
                             .saturating_add(completion_tokens.max(0) as u64);
                         crate::middleware::live_metrics::record_tokens(user_id, tid, live_total);
                     }
+                    true
                 }
             }
         }
         Err(e) => {
             tracing::error!("[Settlement] 启动事务失败: {:?}", e);
+            false
         }
     }
 }
@@ -1911,19 +1945,19 @@ pub(crate) async fn execute_refund_tx(
     pre_deduct_gift: f64,
     detail: &str,
     status_code: u16,
-) {
-    // 时区解析与 slot 预热挪出事务：不得在持行锁的事务内借池第二条连接（12-03 池耗尽根因）
+) -> bool {
+    if user_id.is_empty() {
+        tracing::error!("[Refund] log_id={} 缺少钱包凭证，保留原状态", log_id);
+        return false;
+    }
+    let permit = super::wallet_gate::enter(user_id).await;
     let site_tz = crate::relay::relay_settings::get_cached_site_timezone(&state.db).await;
     let user_td = if pre_deduction > 0.0 {
-        if let Some(tid) = token_id {
+        if token_id.is_some() {
             let td = crate::api::date_helper::resolve_user_timedisplay_name(
                 &state.db, user_id, &site_tz,
             )
             .await;
-            state
-                .quota_memory
-                .warm_slot(&state.db, tid, &td, &super::quota_memory::neutral_limits())
-                .await;
             Some(td)
         } else {
             None
@@ -1934,26 +1968,30 @@ pub(crate) async fn execute_refund_tx(
     match state.db.pool.begin().await {
         Ok(mut tx) => {
             // 原子 CAS：仅当 billing_detail 仍含"冻结"且未被用户取消(499)时才更新，防止并发双重退款
-            let result = sqlx::query(&state.db.format_query(&format!(
-                "UPDATE logs SET status_code = ?, cost = 0.0, pre_deduct_gift = 0.0, billing_detail = ?, is_completed = 1, latency_ms = {latency} WHERE id = ? AND billing_detail LIKE '%冻结%' AND status_code != 499",
+            let result = sqlx::query_scalar::<_, Option<i32>>(&state.db.format_query(&format!(
+                "UPDATE logs SET status_code = ?, cost = 0.0, pre_deduct_gift = 0.0, billing_detail = ?, is_completed = 1, latency_ms = {latency} \
+                 WHERE id = ? AND user_id = ? AND token_id IS NOT DISTINCT FROM ? AND channel_id IS NOT DISTINCT FROM ? \
+                 AND cost = ? AND pre_deduct_gift = ? AND is_completed = 0 AND billing_detail LIKE '%冻结%' \
+                 AND status_code != 499 RETURNING channel_config_id",
                 latency = LATENCY_MS_SQL
             ))).bind(status_code as i32).bind(detail).bind(log_id)
-            .execute(&mut *tx).await;
+            .bind(user_id).bind(token_id).bind(channel_id)
+            .bind(pre_deduction).bind(pre_deduct_gift)
+            .fetch_optional(&mut *tx).await;
 
-            let affected = match &result {
-                Ok(r) => r.rows_affected(),
+            let cfg_id = match result {
+                Ok(Some(id)) => id,
+                Ok(None) => {
+                    let _ = tx.rollback().await;
+                    tracing::info!("[Refund] log_id={} 已处理或凭证已变化，跳过", log_id);
+                    return false;
+                }
                 Err(e) => {
                     tracing::error!("[Refund] 更新日志错误，事务回滚: {:?}", e);
                     let _ = tx.rollback().await;
-                    return;
+                    return false;
                 }
             };
-
-            if affected == 0 {
-                let _ = tx.rollback().await;
-                tracing::info!("[Refund] log_id={} 已处理，跳过", log_id);
-                return;
-            }
 
             // 更新用户退款余额、令牌配额和渠道已用额度，任何异常都会触发事务安全回滚
             let res: Result<(), sqlx::Error> =
@@ -1962,11 +2000,14 @@ pub(crate) async fn execute_refund_tx(
                         let gift_refund =
                             crate::money::round_money(pre_deduct_gift.min(pre_deduction).max(0.0));
                         let balance_refund = crate::money::round_money(pre_deduction - gift_refund);
-                        sqlx::query(&state.db.format_query(
-                        "UPDATE users SET balance = balance + ?, gift_balance = gift_balance + ?, \
-                         updated_at = CURRENT_TIMESTAMP WHERE id = ?"
-                    )).bind(balance_refund).bind(gift_refund).bind(user_id)
-                    .execute(&mut *tx).await?;
+                        let wallet = sqlx::query(&state.db.format_query(
+                            "UPDATE users SET balance = balance + ?, gift_balance = gift_balance + ?, \
+                             updated_at = CURRENT_TIMESTAMP WHERE id = ?"
+                        )).bind(balance_refund).bind(gift_refund).bind(user_id)
+                        .execute(&mut *tx).await?;
+                        if wallet.rows_affected() != 1 {
+                            return Err(sqlx::Error::RowNotFound);
+                        }
 
                         if let Some(tid) = token_id {
                             let user_td = user_td.as_deref().unwrap_or(&site_tz);
@@ -1978,10 +2019,6 @@ pub(crate) async fn execute_refund_tx(
                                 user_td,
                             )
                             .await?;
-                            state
-                                .quota_memory
-                                .apply_refund_ensured(&state.db, tid, user_td, pre_deduction)
-                                .await;
                         }
                         if let Some(cid) = channel_id {
                             crate::relay::channel_quota::refund_channel(
@@ -1993,15 +2030,6 @@ pub(crate) async fn execute_refund_tx(
                             )
                             .await?;
                         }
-                        let cfg_id: Option<i32> = sqlx::query_scalar(
-                            &state
-                                .db
-                                .format_query("SELECT channel_config_id FROM logs WHERE id = ?"),
-                        )
-                        .bind(log_id)
-                        .fetch_optional(&mut *tx)
-                        .await?
-                        .flatten();
                         if let Some(cfg_id) = cfg_id {
                             if cfg_id > 0 {
                                 crate::relay::channel_quota::refund_config(
@@ -2022,16 +2050,21 @@ pub(crate) async fn execute_refund_tx(
             if let Err(e) = res {
                 tracing::error!("[Refund] 更新退款余额或配额失败，事务回滚: {:?}", e);
                 let _ = tx.rollback().await;
+                false
             } else {
                 if let Err(e) = tx.commit().await {
                     tracing::error!("[Refund] 提交事务失败: {:?}", e);
+                    false
                 } else {
+                    drop(permit);
                     tracing::info!("[Refund] 日志ID={}, 退款={:.6}", log_id, pre_deduction);
+                    true
                 }
             }
         }
         Err(e) => {
             tracing::error!("[Refund] 启动事务失败: {:?}", e);
+            false
         }
     }
 }

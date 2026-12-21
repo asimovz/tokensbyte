@@ -12,6 +12,7 @@ pub mod asset_api_profile;
 // 素材上游按渠道分组推导：等级 → 分组 → 凭证 → 绑定（含配置侧唯一性校验）
 pub mod asset_route;
 pub mod billing_pipeline;
+pub(crate) mod wallet_gate;
 pub mod cascade;
 pub mod channel_quota;
 pub mod forward;

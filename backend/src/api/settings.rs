@@ -1472,6 +1472,17 @@ pub async fn repair_failed_logs(
         })));
     }
 
+    // Resolve period settings before acquiring any ledger or wallet locks.
+    let site_tz = crate::relay::relay_settings::get_cached_site_timezone(&state.db).await;
+    let mut user_zones = HashMap::new();
+    for (row, _) in &candidates {
+        if row.token_id.is_some() && !user_zones.contains_key(&row.user_id) {
+            let zone = crate::api::date_helper::resolve_user_timedisplay_name(
+                &state.db, &row.user_id, &site_tz,
+            ).await;
+            user_zones.insert(row.user_id.clone(), zone);
+        }
+    }
     // 启动大事务，确保本次数据订正操作的绝对完整性
     let mut tx = state.db.pool.begin().await?;
 
@@ -1479,7 +1490,7 @@ pub async fn repair_failed_logs(
     let locked_logs: Vec<(i64, f64, i32)> = sqlx::query_as(
         &state
             .db
-            .format_query("SELECT id, cost, status_code FROM logs WHERE id = ANY(?) FOR UPDATE"),
+            .format_query("SELECT id, cost, status_code FROM logs WHERE id = ANY(?) ORDER BY id FOR UPDATE"),
     )
     .bind(&potential_log_ids)
     .fetch_all(&mut *tx)
@@ -1610,32 +1621,21 @@ pub async fn repair_failed_logs(
         }
     }
 
-    let site_tz = crate::relay::relay_settings::get_cached_site_timezone(&state.db).await;
-
     // 【第四步】按 token_id 排序后合并退回令牌额度（总额 + 当期日/周/月；按令牌所属用户 timedisplay）
     let mut sorted_token_ids: Vec<i64> = final_token_refunds.keys().cloned().collect();
     sorted_token_ids.sort();
 
     for token_id in sorted_token_ids {
         if let Some(refund) = final_token_refunds.get(&token_id) {
-            let user_td = crate::api::date_helper::resolve_user_timedisplay_name(
-                &state.db,
-                &refund.user_id,
-                &site_tz,
-            )
-            .await;
+            let user_td = user_zones.get(&refund.user_id).ok_or(sqlx::Error::RowNotFound)?;
             crate::relay::token_quota::refund(
                 &state.db,
                 &mut tx,
                 token_id,
                 refund.cost_refund,
-                &user_td,
+                user_td,
             )
             .await?;
-            state
-                .quota_memory
-                .apply_refund_ensured(&state.db, token_id, &user_td, refund.cost_refund)
-                .await;
         }
     }
 

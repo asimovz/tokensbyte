@@ -542,8 +542,9 @@ impl HaAttempt {
             false,
         );
 
-        if self.try_switch(ctx.state, channel, fail_status, &msg) {
-            self.refund_continue(ctx, bill.as_ref()).await;
+        if self.try_switch(ctx.state, channel, fail_status, &msg)
+            && self.refund_continue(ctx, bill.as_ref()).await
+        {
             return true;
         }
 
@@ -568,7 +569,7 @@ impl HaAttempt {
     }
 
     /// 续试：有预扣时按日志行退款，并清零首败预扣字段防 finish 双退
-    async fn refund_continue(&mut self, ctx: &HaBillCtx<'_>, last: Option<&FailBill>) {
+    async fn refund_continue(&mut self, ctx: &HaBillCtx<'_>, last: Option<&FailBill>) -> bool {
         let has_pre = last
             .map(|b| b.pre_deducted > 0.0 || b.pre_deduct_gift > 0.0)
             .or_else(|| {
@@ -579,14 +580,17 @@ impl HaAttempt {
             })
             .unwrap_or(false);
         if has_pre {
-            if let Some(log_id) = self.pending_log_id {
-                super::proxy::refund_pending(ctx.state, log_id).await;
+            let Some(log_id) = self.pending_log_id else { return false; };
+            if !super::proxy::refund_pending(ctx.state, log_id).await {
+                // Keep the original reservation for the terminal CAS.
+                return false;
             }
         }
         if let Some(fb) = self.first.as_mut().and_then(|f| f.bill.as_mut()) {
             fb.pre_deducted = 0.0;
             fb.pre_deduct_gift = 0.0;
         }
+        true
     }
 
     /// 成功子渠：记 snap + 写插件表（主站 logs 已由外部 record_and_bill）
@@ -987,7 +991,8 @@ fn is_access_side_err(err: &AppError) -> bool {
         | AppError::BadRequest(_)
         | AppError::Unauthorized
         | AppError::AuthFailed(_) => true,
-        AppError::Internal(m) if m.contains("预扣费") => true,
+        AppError::Internal(m) if m.contains("预扣费") || m.contains("预扣记账") => true,
+        AppError::Conflict(m) if m.contains("预扣凭证") => true,
         _ => false,
     }
 }

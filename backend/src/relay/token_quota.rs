@@ -6,7 +6,7 @@
  */
 
 //! 令牌额度累加 / 退款（事务内调用，FOR UPDATE 防并发超用）
-//! 热路径优先走内存拦截 + BillingPipeline 异步刷库；管道满时回退本模块同步 consume。
+//! 热路径使用已通过准入的额度，与账本同一事务提交；不在持锁时借连接、操作缓存或投队列。
 
 use crate::db::Database;
 use crate::models::ApiToken;
@@ -56,86 +56,6 @@ fn refund_sql() -> &'static str {
      WHERE id = ?"
 }
 
-/// 异步优先切流：内存占用额度 → 投递 MPSC；失败则事务内同步落库（内存已占用，不再 apply_incr）。
-pub async fn consume_async_or_sync(
-    state: &AppState,
-    tx: &mut Transaction<'_, Postgres>,
-    token: &ApiToken,
-    amount: f64,
-    timedisplay: &str,
-) -> Result<f64, sqlx::Error> {
-    if amount <= 0.0 || token.id <= 0 {
-        return Ok(0.0);
-    }
-
-    let limits = super::quota_memory::limits_from_token(token);
-    let incr = match state
-        .quota_memory
-        .check_and_incr_quota(&state.db, token.id, amount, timedisplay, &limits)
-        .await
-    {
-        Ok(v) => v,
-        Err(e) => {
-            // 在途结算：中间件已放行，强制记入以免钱包已扣而令牌未计
-            tracing::warn!(
-                "[TokenQuota] 限额已满仍强制落账 令牌ID={} 金额={:.6}: {}",
-                token.id,
-                amount,
-                e
-            );
-            match state
-                .quota_memory
-                .force_incr_ensured(&state.db, token.id, amount, timedisplay, &limits)
-                .await
-            {
-                Ok(v) => v,
-                Err(e2) => {
-                    tracing::error!(
-                        "[TokenQuota] 强制落账失败 令牌ID={}: {}，回退同步写库",
-                        token.id,
-                        e2
-                    );
-                    let (day, week, month) = crate::models::quota_period_keys(timedisplay);
-                    consume_db_with_keys(&state.db, tx, token.id, amount, &day, &week, &month)
-                        .await?;
-                    return Ok(amount);
-                }
-            }
-        }
-    };
-    if incr.amount <= 0.0 {
-        return Ok(0.0);
-    }
-
-    let event = super::billing_pipeline::ConsumeEvent {
-        token_id: token.id,
-        amount: incr.amount,
-        day: incr.day.clone(),
-        week: incr.week.clone(),
-        month: incr.month.clone(),
-    };
-    if state.billing_ingress.try_enqueue(event) {
-        return Ok(incr.amount);
-    }
-
-    tracing::warn!(
-        "[TokenQuota] BillingPipeline 已满，回退同步落库 令牌ID={} 金额={:.6}",
-        token.id,
-        incr.amount
-    );
-    // 内存已累加：同步只写 DB，使用消费时刻锁定的 keys
-    consume_db_with_keys(
-        &state.db,
-        tx,
-        token.id,
-        incr.amount,
-        &incr.day,
-        &incr.week,
-        &incr.month,
-    )
-    .await?;
-    Ok(incr.amount)
-}
 
 /// 仅写 DB（不改内存）；使用调用方锁定的 period keys。
 async fn consume_db_with_keys(
@@ -167,9 +87,8 @@ async fn consume_db_with_keys(
     Ok(())
 }
 
-/// Persist an already-admitted async task's full reservation atomically with
-/// the frozen task record; over-limit in-flight requests are still accounted.
-pub(super) async fn reserve_frozen_task(
+/// Already admitted work (including frozen reservations) always counts in full.
+pub(super) async fn persist_admitted(
     db: &Database,
     tx: &mut Transaction<'_, Postgres>,
     token_id: i64,
@@ -250,7 +169,7 @@ pub async fn refund(
     Ok(())
 }
 
-/// 带内存镜像的结算差额（异步任务结算等低频路径）
+/// Already admitted; invalidate the in-memory mirror only after a successful commit.
 pub async fn apply_delta_with_memory(
     state: &AppState,
     tx: &mut Transaction<'_, Postgres>,
@@ -259,30 +178,9 @@ pub async fn apply_delta_with_memory(
     tz_name: &str,
 ) -> Result<f64, sqlx::Error> {
     if delta > 0.0 {
-        let added = consume(&state.db, tx, token_id, delta, tz_name).await?;
-        if added > 0.0 {
-            let day = crate::time_system::local_period_keys(tz_name).day;
-            state.quota_memory.apply_incr(token_id, &day, added);
-            return Ok(added);
-        }
-        // 限额已满仍强制写库；丢弃内存 slot，下次请求从 DB hydrate，避免漏加或双加
-        tracing::warn!(
-            "[TokenQuota] 结算追加限额已满仍强制落账 令牌ID={} 金额={:.6}",
-            token_id,
-            delta
-        );
-        consume_db_only(&state.db, tx, token_id, delta, tz_name).await?;
-        state.quota_memory.invalidate_token(token_id);
-        Ok(delta)
+        persist_admitted(&state.db, tx, token_id, delta, tz_name).await?;
     } else if delta < 0.0 {
-        let amount = -delta;
-        refund(&state.db, tx, token_id, amount, tz_name).await?;
-        state
-            .quota_memory
-            .apply_refund_ensured(&state.db, token_id, tz_name, amount)
-            .await;
-        Ok(delta)
-    } else {
-        Ok(0.0)
+        refund(&state.db, tx, token_id, -delta, tz_name).await?;
     }
+    Ok(delta)
 }

@@ -1654,9 +1654,12 @@ pub async fn volcengine_task_cancel(
             .await
             .unwrap_or(None);
 
-        let (pre_deduction, pre_deduct_gift, token_id_opt, channel_id_opt) =
-            log_data.unwrap_or((0.0, 0.0, None, None));
-        super::task::execute_refund_tx(
+        let Some((pre_deduction, pre_deduct_gift, token_id_opt, channel_id_opt)) = log_data else {
+            tracing::error!("[Refund] 取消后读取凭证失败，保留原状态");
+            return Ok(Response::builder().status(200).header("Content-Type","application/json")
+                .body(axum::body::Body::from(serde_json::json!({"message":"上游已取消，退款状态待核实"}).to_string())).unwrap());
+        };
+        if !super::task::execute_refund_tx(
             &state,
             log_id,
             &token.user_id,
@@ -1667,7 +1670,10 @@ pub async fn volcengine_task_cancel(
             "用户主动取消任务，预扣费已退回",
             499,
         )
-        .await;
+        .await {
+            return Ok(Response::builder().status(200).header("Content-Type","application/json")
+                .body(axum::body::Body::from(serde_json::json!({"message":"上游已取消，退款状态待核实"}).to_string())).unwrap());
+        }
         tracing::info!(
             "[Volcengine Cancel] 预扣费已退还 日志ID={} 退款金额={:.6}",
             log_id,

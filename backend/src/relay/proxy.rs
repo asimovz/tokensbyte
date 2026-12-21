@@ -554,8 +554,15 @@ pub async fn pre_deduct(
     if amount <= 0.0 {
         return Ok(0.0);
     }
+    let log_id = pending_log_id.ok_or_else(|| sqlx::Error::Protocol("pre_deduct: pending log missing".into()))?;
     let amount = crate::money::round_money(amount);
+    let _permit = super::wallet_gate::enter(user_id).await;
     let mut tx = state.db.pool.begin().await?;
+    // Never reset a closed/frozen row or overwrite an outstanding reservation.
+    match lock_pending_prepay(&state.db, &mut tx, log_id).await? {
+        Some((owner, cost, gift)) if owner == user_id && cost == 0.0 && gift == 0.0 => {}
+        _ => return Err(sqlx::Error::Protocol("pending_prepaid_or_closed".into())),
+    }
     let (bal, gift, credit): (f64, f64, f64) = sqlx::query_as(&state.db.format_query(
         "SELECT balance, gift_balance, credit_limit FROM users WHERE id = ? FOR UPDATE",
     ))
@@ -579,35 +586,27 @@ pub async fn pre_deduct(
     .await?;
 
     // 写入预扣凭证；HA 失败复用同一 pending 时重置为处理中，供崩溃补偿/孤儿清理命中。
-    // 冻结成功后不会再 pre_deduct，无需对冻结态做分支防护。
-    if let Some(log_id) = pending_log_id {
-        let touched = sqlx::query(&state.db.format_query(
-            "UPDATE logs SET cost = ?, pre_deduct_gift = ?, status_code = 0, is_completed = 0, \
-             error_message = NULL, billing_detail = '请求处理中' WHERE id = ?",
-        ))
-        .bind(amount)
-        .bind(gift_deducted)
-        .bind(log_id)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-        if touched == 0 {
-            tx.rollback().await?;
-            tracing::error!(
-                "[PreDeduct] pending log {} 不存在，回滚预扣 user={}",
-                log_id,
-                user_id
-            );
-            return Err(sqlx::Error::Protocol(
-                "pre_deduct: pending log missing".into(),
-            ));
-        }
-    } else {
-        tracing::warn!(
-            "[PreDeduct] 无 pending_log_id，仅扣钱包无法崩溃退款 user={} amount={:.6}",
-            user_id,
-            amount
+    // 已先锁定并核对未结案、未预扣的同行。
+    let touched = sqlx::query(&state.db.format_query(
+        "UPDATE logs SET cost = ?, pre_deduct_gift = ?, status_code = 0, is_completed = 0, \
+         error_message = NULL, billing_detail = '请求处理中' WHERE id = ?",
+    ))
+    .bind(amount)
+    .bind(gift_deducted)
+    .bind(log_id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if touched == 0 {
+        tx.rollback().await?;
+        tracing::error!(
+            "[PreDeduct] pending log {} 不存在，回滚预扣 user={}",
+            log_id,
+            user_id
         );
+        return Err(sqlx::Error::Protocol(
+            "pre_deduct: pending log missing".into(),
+        ));
     }
 
     tx.commit().await?;
@@ -636,6 +635,10 @@ pub async fn pre_deduct_or_intercept(
     }
     match pre_deduct(state, &token.user_id, pre_deduction, pending_log_id).await {
         Ok(gift) => Ok(gift),
+        Err(sqlx::Error::Protocol(msg)) if msg == "pending_prepaid_or_closed" => {
+            tracing::warn!("[PreDeduct] 拒绝覆盖已预扣或关闭的账本 {:?}", pending_log_id);
+            Err(AppError::Conflict("请求已处理或已有预扣凭证".into()))
+        }
         Err(e) => {
             let err_msg = match &e {
                 sqlx::Error::RowNotFound => "余额不足".to_string(),
@@ -1263,129 +1266,23 @@ pub async fn record_and_bill_inner(p: BillRecord<'_>) {
         .map(|v| super::response_formatter::extract_async_task_id(&v))
         .unwrap_or_default();
     let is_freeze = !task_id.is_empty() && billing_detail.as_deref().map_or(false, |d| d.contains("冻结"));
-    let durable_reservation = is_freeze && settled_cost > 0.0 && token.id > 0;
-    // 时区解析与额度 slot 预热放在事务开始前：二者需向连接池借第二条连接，
-    // 不能发生在结算事务持有行锁期间（12-03 池耗尽根因）
-    let tz_pair = if settled_cost > 0.0 || pre_deducted > 0.0 {
-        let site_tz = crate::relay::relay_settings::get_cached_site_timezone(&state.db).await;
-        let tz = crate::api::date_helper::resolve_user_timedisplay_name(
-            &state.db,
-            &token.user_id,
-            &site_tz,
-        )
-        .await;
-        if settled_cost > 0.0 && !durable_reservation {
-            let limits = super::quota_memory::limits_from_token(token);
-            state
-                .quota_memory
-                .warm_slot(&state.db, token.id, &tz, &limits)
-                .await;
-        }
-        Some((site_tz, tz))
-    } else {
-        None
-    };
-
+    let persist_quota = settled_cost > 0.0 && token.id > 0;
+    // Queue without holding a database connection. No outer permit during compensation.
     let res: Result<(), sqlx::Error> = async {
+        let _permit = super::wallet_gate::enter(&token.user_id).await;
+        let tz_pair = if settled_cost > 0.0 || pre_deducted > 0.0 {
+            let site_tz = crate::relay::relay_settings::get_cached_site_timezone(&state.db).await;
+            let tz = crate::api::date_helper::resolve_user_timedisplay_name(
+                &state.db, &token.user_id, &site_tz,
+            ).await;
+            Some((site_tz, tz))
+        } else {
+            None
+        };
         let mut tx = state.db.pool.begin().await?;
-        // Align with refund's lock order: log -> user -> token -> channel.
-        // A freeze becomes observable to another instance only when its token
-        // reservation and ledger are both committed. Never enqueue this debit.
-        if durable_reservation {
-            if let Some(log_id) = pending_log_id {
-                if lock_pending_prepay(&state.db, &mut tx, log_id).await?.is_none() {
-                    return Err(sqlx::Error::Protocol("pending_cas_miss".into()));
-                }
-            }
-        }
-
-        if let Some((site_tz, tz)) = &tz_pair {
-            if settled_cost > 0.0 && !durable_reservation {
-                let _added = super::token_quota::consume_async_or_sync(
-                    state,
-                    &mut tx,
-                    token,
-                    settled_cost,
-                    tz,
-                )
-                .await?;
-            }
-
-            if apply_balance > 0.0 {
-                sqlx::query(&state.db.format_query(
-                    "UPDATE users SET
-                     balance = CASE WHEN gift_balance >= ? THEN balance ELSE balance - (? - gift_balance) END,
-                     gift_used_quota = gift_used_quota + ? + CASE WHEN gift_balance >= ? THEN ? ELSE gift_balance END,
-                     gift_balance = CASE WHEN gift_balance >= ? THEN gift_balance - ? ELSE 0 END,
-                     used_quota = used_quota + ?,
-                     updated_at = CURRENT_TIMESTAMP
-                     WHERE id = ?",
-                ))
-                .bind(apply_balance).bind(apply_balance)
-                .bind(pre_deduct_gift).bind(apply_balance).bind(apply_balance)
-                .bind(apply_balance).bind(apply_balance).bind(settled_cost).bind(&token.user_id)
-                .execute(&mut *tx)
-                .await?;
-            } else if apply_balance < 0.0 {
-                let refund = -apply_balance;
-                let gift_cost = settled_cost.min(pre_deduct_gift);
-                let gift_refund = pre_deduct_gift - gift_cost;
-                let balance_refund = refund - gift_refund;
-                sqlx::query(&state.db.format_query(
-                    "UPDATE users SET balance = balance + ?, gift_balance = gift_balance + ?, used_quota = used_quota + ?, gift_used_quota = gift_used_quota + ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
-                ))
-                .bind(balance_refund)
-                .bind(gift_refund)
-                .bind(settled_cost)
-                .bind(gift_cost)
-                .bind(&token.user_id)
-                .execute(&mut *tx)
-                .await?;
-            } else {
-                // apply==0：冻结阶段不累加 used_quota；同步精确匹配则累加
-                let (add_used, add_gift) = if is_freeze {
-                    (0.0, 0.0)
-                } else {
-                    (settled_cost, settled_cost.min(pre_deduct_gift))
-                };
-                sqlx::query(&state.db.format_query(
-                    "UPDATE users SET used_quota = used_quota + ?, gift_used_quota = gift_used_quota + ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
-                ))
-                .bind(add_used)
-                .bind(add_gift)
-                .bind(&token.user_id)
-                .execute(&mut *tx)
-                .await?;
-            }
-            if durable_reservation {
-                // This operation has already passed admission; persist the full
-                // amount, even if another request reached an in-memory limit.
-                super::token_quota::reserve_frozen_task(
-                    &state.db,
-                    &mut tx,
-                    token.id,
-                    settled_cost,
-                    tz,
-                )
-                .await?;
-            }
-
-            if channel_id > 0 && settled_cost > 0.0 {
-                super::channel_quota::consume_channel(
-                    &state.db, &mut tx, channel_id, settled_cost, &site_tz,
-                )
-                .await?;
-            }
-            if let Some(cfg_id) = channel_config_id {
-                if cfg_id > 0 && settled_cost > 0.0 {
-                    super::channel_quota::consume_config(
-                        &state.db, &mut tx, cfg_id as i64, settled_cost, &site_tz,
-                    )
-                    .await?;
-                }
-            }
-        }
-
+        // One transaction: acquire and update the wide ledger row before touching
+        // the hot wallet. A concurrent reader cannot see this change until commit.
+        let start = std::time::Instant::now();
         let db_post_response = if is_freeze {
             resp_content.clone()
         } else {
@@ -1413,7 +1310,8 @@ pub async fn record_and_bill_inner(p: BillRecord<'_>) {
                  billing_features = ?, pre_deduct_gift = ?, is_completed = ?, \
                  channel_config_id = ?, is_ha = ?, \
                  plugin_tag = CASE WHEN ? = '' THEN plugin_tag ELSE ? END \
-                 WHERE id = ? AND status_code = 0",
+                 WHERE id = ? AND status_code = 0 AND is_completed = 0 AND user_id = ? \
+                 AND cost = ? AND pre_deduct_gift = ?",
             ))
             .bind(channel_id)
             .bind(model_name)
@@ -1442,6 +1340,7 @@ pub async fn record_and_bill_inner(p: BillRecord<'_>) {
             .bind(plugin_tag.unwrap_or(""))
             .bind(plugin_tag.unwrap_or(""))
             .bind(log_id)
+            .bind(&token.user_id).bind(pre_deducted).bind(pre_deduct_gift)
             .execute(&mut *tx)
             .await?
             .rows_affected();
@@ -1489,17 +1388,104 @@ pub async fn record_and_bill_inner(p: BillRecord<'_>) {
             .execute(&mut *tx)
             .await?;
         }
+        let ledger_ms = start.elapsed().as_millis();
+        let wallet_start = std::time::Instant::now();
+        let mut wallet_ms = 0;
+        if let Some((site_tz, tz)) = &tz_pair {
+            let wallet = if apply_balance > 0.0 {
+                sqlx::query(&state.db.format_query(
+                    "UPDATE users SET
+                     balance = CASE WHEN gift_balance >= ? THEN balance ELSE balance - (? - gift_balance) END,
+                     gift_used_quota = gift_used_quota + ? + CASE WHEN gift_balance >= ? THEN ? ELSE gift_balance END,
+                     gift_balance = CASE WHEN gift_balance >= ? THEN gift_balance - ? ELSE 0 END,
+                     used_quota = used_quota + ?,
+                     updated_at = CURRENT_TIMESTAMP
+                     WHERE id = ?",
+                ))
+                .bind(apply_balance).bind(apply_balance)
+                .bind(pre_deduct_gift).bind(apply_balance).bind(apply_balance)
+                .bind(apply_balance).bind(apply_balance).bind(settled_cost).bind(&token.user_id)
+                .execute(&mut *tx)
+                .await?
+            } else if apply_balance < 0.0 {
+                let refund = -apply_balance;
+                let gift_cost = settled_cost.min(pre_deduct_gift);
+                let gift_refund = pre_deduct_gift - gift_cost;
+                let balance_refund = refund - gift_refund;
+                sqlx::query(&state.db.format_query(
+                    "UPDATE users SET balance = balance + ?, gift_balance = gift_balance + ?, used_quota = used_quota + ?, gift_used_quota = gift_used_quota + ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                ))
+                .bind(balance_refund)
+                .bind(gift_refund)
+                .bind(settled_cost)
+                .bind(gift_cost)
+                .bind(&token.user_id)
+                .execute(&mut *tx)
+                .await?
+            } else {
+                // apply==0：冻结阶段不累加 used_quota；同步精确匹配则累加
+                let (add_used, add_gift) = if is_freeze {
+                    (0.0, 0.0)
+                } else {
+                    (settled_cost, settled_cost.min(pre_deduct_gift))
+                };
+                sqlx::query(&state.db.format_query(
+                    "UPDATE users SET used_quota = used_quota + ?, gift_used_quota = gift_used_quota + ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                ))
+                .bind(add_used)
+                .bind(add_gift)
+                .bind(&token.user_id)
+                .execute(&mut *tx)
+                .await?
+            };
+            if wallet.rows_affected() != 1 {
+                return Err(sqlx::Error::Protocol("wallet_missing".into()));
+            }
+            wallet_ms = wallet_start.elapsed().as_millis();
+            if persist_quota {
+                // This operation has already passed admission; persist the full
+                // amount, even if another request reached an in-memory limit.
+                super::token_quota::persist_admitted(
+                    &state.db,
+                    &mut tx,
+                    token.id,
+                    settled_cost,
+                    tz,
+                )
+                .await?;
+            }
+
+            if channel_id > 0 && settled_cost > 0.0 {
+                super::channel_quota::consume_channel(
+                    &state.db, &mut tx, channel_id, settled_cost, &site_tz,
+                )
+                .await?;
+            }
+            if let Some(cfg_id) = channel_config_id {
+                if cfg_id > 0 && settled_cost > 0.0 {
+                    super::channel_quota::consume_config(
+                        &state.db, &mut tx, cfg_id as i64, settled_cost, &site_tz,
+                    )
+                    .await?;
+                }
+            }
+        }
+        let before_commit_ms = wallet_start.elapsed().as_millis();
+        let commit = std::time::Instant::now();
         tx.commit().await?;
+        if start.elapsed().as_millis() >= 250 {
+            tracing::info!(
+                "[WalletTiming] ledger_ms={} wallet_query_ms={} after_wallet_ms={} commit_ms={}",
+                ledger_ms, wallet_ms, before_commit_ms.saturating_sub(wallet_ms),
+                commit.elapsed().as_millis()
+            );
+        }
         Ok(())
     }
     .await;
     // last_used_at 已移出结算事务：commit 后独立短语句，失败仅告警、不影响计费落库
     if res.is_ok() {
-        if durable_reservation {
-            // Rehydrate from durable state rather than applying an increment
-            // after a different process may already have settled or refunded it.
-            state.quota_memory.invalidate_token(token.id);
-        }
+        // Admission reads the committed counters in the next auth query.
         if let Err(e) = sqlx::query(&state.db.format_query(
             "UPDATE api_tokens SET last_used_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?"
         ))
@@ -1523,21 +1509,16 @@ pub async fn record_and_bill_inner(p: BillRecord<'_>) {
             const DETAIL: &str = "计费落库失败，预扣费已退回";
             if let Some(log_id) = pending_log_id {
                 let _ = close_pending_and_refund(state, log_id, 500, DETAIL, DETAIL).await;
-            } else if let Err(e) = refund_wallet_sql(
-                &state.db,
-                &state.db.pool,
-                &token.user_id,
-                pre_deducted,
-                pre_deduct_gift,
-            )
-            .await
-            {
-                tracing::error!(
-                    "[BillCompensate] 无 pending 日志钱包退款失败 user={} amount={:.6}: {:?}",
-                    token.user_id,
-                    pre_deducted,
-                    e
-                );
+            } else {
+                let _permit = super::wallet_gate::enter(&token.user_id).await;
+                if let Err(e) = refund_wallet_sql(
+                    &state.db, &state.db.pool, &token.user_id, pre_deducted, pre_deduct_gift,
+                ).await {
+                    tracing::error!(
+                        "[BillCompensate] 无 pending 日志钱包退款失败 user={} amount={:.6}: {:?}",
+                        token.user_id, pre_deducted, e
+                    );
+                }
             }
         }
     } else if crate::money::round_money(cost) > 0.0 {
@@ -1575,6 +1556,18 @@ async fn settle_pending_prepay(
     } else {
         "HA"
     };
+    // Only use the first read for routing; the locked row is authoritative.
+    let owner = match sqlx::query_scalar::<_, String>(
+        "SELECT user_id FROM logs WHERE id = $1 AND status_code = 0"
+    ).bind(log_id).fetch_optional(&state.db.pool).await {
+        Ok(Some(owner)) => owner,
+        Ok(None) => return false,
+        Err(e) => {
+            tracing::error!("[{tag}] 读取待处理记录失败 日志ID={}: {:?}", log_id, e);
+            return false;
+        }
+    };
+    let _permit = super::wallet_gate::enter(&owner).await;
     let mut tx = match state.db.pool.begin().await {
         Ok(tx) => tx,
         Err(e) => {
@@ -1595,6 +1588,10 @@ async fn settle_pending_prepay(
         let _ = tx.rollback().await;
         return false;
     };
+    if user_id != owner {
+        let _ = tx.rollback().await;
+        return false;
+    }
     let cost = crate::money::round_money(cost);
     let pre_deduct_gift = crate::money::round_money(pre_deduct_gift);
 
@@ -1697,7 +1694,7 @@ where
     let cost = crate::money::round_money(cost.max(0.0));
     let gift_refund = crate::money::round_money(pre_deduct_gift.min(cost).max(0.0));
     let balance_refund = crate::money::round_money(cost - gift_refund);
-    sqlx::query(&db.format_query(
+    let wallet = sqlx::query(&db.format_query(
         "UPDATE users SET balance = balance + ?, gift_balance = gift_balance + ?, \
          updated_at = CURRENT_TIMESTAMP WHERE id = ?",
     ))
@@ -1706,6 +1703,9 @@ where
     .bind(user_id)
     .execute(executor)
     .await?;
+    if wallet.rows_affected() != 1 {
+        return Err(sqlx::Error::Protocol("wallet_missing".into()));
+    }
     Ok(())
 }
 
@@ -1893,8 +1893,8 @@ pub async fn record_zero_cost_fail(p: ZeroCostUpstreamFail<'_>) -> (u16, String)
 }
 
 /// HA 续试：按行内预扣凭证退钱包并清零 cost，保持 pending（status_code=0）供下一子渠结算
-pub async fn refund_pending(state: &Arc<AppState>, log_id: i64) {
-    let _ = settle_pending_prepay(state, log_id, None).await;
+pub async fn refund_pending(state: &Arc<AppState>, log_id: i64) -> bool {
+    settle_pending_prepay(state, log_id, None).await
 }
 
 /// JSON 则走统一 OpenAI 错误规范化；非 JSON 原样返回

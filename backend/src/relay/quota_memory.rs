@@ -498,6 +498,25 @@ impl MemoryQuotaGuard {
     }
 }
 
+/// Same micro-unit rounding, time zone and limits as hydrated slots, without
+/// retaining mutable state between requests handled by different nodes.
+pub fn check_snapshot(
+    token: &crate::models::ApiToken,
+    timedisplay: &str,
+) -> Result<(), QuotaMemoryError> {
+    let keys = local_period_keys(timedisplay);
+    MemoryQuotaGuard::assert_under_limit(&QuotaSlot {
+        daily_used: AtomicU64::new(to_micros(token.effective_daily_used(&keys.day))),
+        weekly_used: AtomicU64::new(to_micros(token.effective_weekly_used(&keys.week))),
+        monthly_used: AtomicU64::new(to_micros(token.effective_monthly_used(&keys.month))),
+        total_used: AtomicU64::new(to_micros(token.quota_used)),
+        daily_limit: limit_opt(token.daily_quota_limit),
+        weekly_limit: limit_opt(token.weekly_quota_limit),
+        monthly_limit: limit_opt(token.monthly_quota_limit),
+        total_limit: limit_opt(token.quota_limit),
+    })
+}
+
 /// 从 ApiToken 构造限额快照（hydration 优先读库；此处供 miss 回退）
 pub fn limits_from_token(token: &crate::models::ApiToken) -> QuotaLimits {
     QuotaLimits {

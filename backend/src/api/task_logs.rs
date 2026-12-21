@@ -458,9 +458,11 @@ pub async fn cancel_task_log(
         .await
         .unwrap_or(None);
 
-    let (pre_deduction, pre_deduct_gift, token_id_opt, channel_id_opt) =
-        log_data.unwrap_or((0.0, 0.0, None, None));
-    crate::relay::task::execute_refund_tx(
+    let Some((pre_deduction, pre_deduct_gift, token_id_opt, channel_id_opt)) = log_data else {
+        tracing::error!("[Refund] 取消后读取凭证失败，保留原状态");
+        return Ok(Json(serde_json::json!({"message":"上游已取消，退款状态待核实"})));
+    };
+    if !crate::relay::task::execute_refund_tx(
         &state,
         id,
         &user_id,
@@ -471,7 +473,9 @@ pub async fn cancel_task_log(
         "用户主动取消任务，预扣费已退回",
         499,
     )
-    .await;
+    .await {
+        return Ok(Json(serde_json::json!({"message":"上游已取消，退款状态待核实"})));
+    }
     tracing::info!(
         "[CancelTaskLog] 任务已取消 log_id={}, refunded={:.6}",
         id,
