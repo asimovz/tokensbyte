@@ -299,6 +299,8 @@
     "duration_hm": "{{hours}} giờ {{minutes}} phút"
   },
   "logs": {
+    "list_unavailable": "Tạm thời không thể tải danh sách nhật ký. Vui lòng thử lại sau.",
+    "retry": "Thử lại",
     "title": "Nhật ký cuộc gọi",
     "time": "Thời gian",
     "model": "Mô hình",

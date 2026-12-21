@@ -281,6 +281,8 @@
     "duration_hm": "{{hours}}時間 {{minutes}}分"
   },
   "logs": {
+    "list_unavailable": "ログ一覧を読み込めません。しばらくしてから再試行してください。",
+    "retry": "再試行",
     "title": "ログクエリ",
     "time": "時間",
     "model": "モデル",

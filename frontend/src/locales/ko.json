@@ -281,6 +281,8 @@
     "duration_hm": "{{hours}}시간 {{minutes}}분"
   },
   "logs": {
+    "list_unavailable": "지금은 로그 목록을 불러올 수 없습니다. 잠시 후 다시 시도해 주세요.",
+    "retry": "다시 시도",
     "title": "로그 쿼리",
     "time": "시간",
     "model": "모델",

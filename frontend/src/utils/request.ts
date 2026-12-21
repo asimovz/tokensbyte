@@ -12,6 +12,13 @@ import i18n from '../i18n';
 import { resolveTimedisplay } from './timedisplay';
 import { isAwaitingFreshSetup } from './freshSetup';
 
+declare module 'axios' {
+  interface AxiosRequestConfig {
+    /** 由页面就地提示的 HTTP 状态，失败仍会进入 catch。 */
+    inlineErrorStatuses?: readonly number[];
+  }
+}
+
 // 全局限制同时最多显示 3 条消息
 message.config({ maxCount: 3 });
 
@@ -98,6 +105,9 @@ request.interceptors.response.use(
     }
     if (response) {
       const { status, data } = response;
+      if (status !== 401 && status !== 403 && config?.inlineErrorStatuses?.includes(status)) {
+        return Promise.reject(error);
+      }
 
       // 开发环境下，处理后端正在重启/编译的 502/503/504 错误
       if (status === 502 || status === 503 || status === 504) {

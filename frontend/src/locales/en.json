@@ -372,6 +372,8 @@
     "duration_hm": "{{hours}}h {{minutes}}m"
   },
   "logs": {
+    "list_unavailable": "Unable to load logs right now. Please try again later.",
+    "retry": "Retry",
     "title": "Request Logs",
     "time": "Time",
     "model": "Model",

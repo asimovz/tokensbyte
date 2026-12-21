@@ -370,6 +370,8 @@
     "duration_hm": "{{hours}}小時 {{minutes}}分鐘"
   },
   "logs": {
+    "list_unavailable": "暫時無法載入日誌清單，請稍後再試。",
+    "retry": "重試",
     "title": "日誌記錄",
     "time": "時間",
     "model": "模型",

@@ -371,6 +371,8 @@
     "duration_hm": "{{hours}}小时 {{minutes}}分钟"
   },
   "logs": {
+    "list_unavailable": "日志列表暂时无法加载，请稍后重试。",
+    "retry": "重试",
     "title": "日志记录",
     "time": "时间",
     "model": "模型",

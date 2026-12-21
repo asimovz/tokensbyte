@@ -16,6 +16,8 @@ cargo build --manifest-path "$dest/backend/Cargo.toml" --target-dir "$dest/targe
 printf '统计服务制品：%s\n' "$dest/target/release/tokensbyte-server"
 ```
 
-运行时仅监听 `127.0.0.1:39621`，设置 `HOST=127.0.0.1` 和 `PORT=39621`，留空 `CORS_ORIGINS`。通过受控环境注入 `DATABASE_URL` 与匹配主应用的 `JWT_SECRET`，切勿提交实际值。独立连接池上限为 3。
+运行时仅监听回环地址，设置 `HOST=127.0.0.1` 和 `PORT=39621` 或 `PORT=39622`（每个实例只绑定一个端口），留空 `CORS_ORIGINS`。通过受控环境注入 `DATABASE_URL` 与匹配主应用的 `JWT_SECRET`，切勿提交实际值。每个实例的独立连接池上限为 3。
+
+滚动发布时先确认数据库连接余量，在空闲端口并行启动候选实例。验证健康和鉴权后，仅将下方两个精确路径切换至新端口，检查配置并优雅重载 Nginx。保留旧实例供在途请求完成和回退。前端应先在全部节点放好新静态资源，再原子替换各节点的入口，保留旧资源。
 
 仅将 `GET /api/v1/logs` 及管理员的 `POST /api/v1/users/consumption/stats_batch` 分流至此服务，其他业务请求仍交由主应用处理。更换基线前需重新核对鉴权、统计查询和前端降级行为。

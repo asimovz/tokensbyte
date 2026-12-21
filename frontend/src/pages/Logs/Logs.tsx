@@ -6,6 +6,7 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { isAxiosError } from 'axios';
 import { useSearchParams } from 'react-router-dom';
 import { Table, Tag, Card, Typography, Space, Input, Button, Row, Col, Descriptions, theme, Grid, Tooltip, DatePicker, message, Modal, Spin, Select } from 'antd';
 import MobileCardList, { MobileCard, CardRow } from '../../components/MobileCardList';
@@ -32,6 +33,9 @@ const { useBreakpoint } = Grid;
 
 /** 筛选栏“全部错误”哨兵值（不等于具体状态码，走 error_only 过滤） */
 const ALL_ERROR_FILTER_VALUE = 'error';
+
+// 旧统计服务把明细查询失败也返回为 429；新服务用 503 区分。
+const LOG_LIST_UNAVAILABLE = [429, 503];
 
 /** 筛选栏常用状态码（含上游常见 422） */
 const STATUS_CODE_FILTER_VALUES = [
@@ -202,6 +206,7 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
     })),
   ];
   const [logs, setLogs] = useState<RequestLog[]>([]);
+  const [listUnavailable, setListUnavailable] = useState(false);
   const [loading, setLoading] = useState(true);
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(1);
@@ -235,6 +240,25 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
     handleExpand,
     resetDetailCache,
   } = useLogDetailLoader(rowIds);
+
+  const clearResults = useCallback(() => {
+    setLogs([]);
+    setTotal(0);
+    setStats(null);
+    resetDetailCache();
+  }, [resetDetailCache]);
+
+  const changeLogType = (next: string) => {
+    if (next !== actionTypeFilter) {
+      // 切换时就使旧请求失效，不等新标签的 effect 执行。
+      queryGuardRef.current.dispose();
+      clearResults();
+      setListUnavailable(false);
+      setLoading(true);
+      setActionTypeFilter(next);
+    }
+    setPage(1);
+  };
 
   useEffect(() => {
     const guard = queryGuardRef.current;
@@ -281,6 +305,7 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
   }) => {
     const signal = queryGuardRef.current.begin();
     setLoading(true);
+    setListUnavailable(false);
     try {
       const o = overrides as object | undefined;
       const params: Record<string, unknown> = {
@@ -300,7 +325,7 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
       };
 
       const resp = await request.get<unknown, LogStats & { data: RequestLog[]; total: number; allow_details?: boolean }>(
-        '/logs', { params, signal, headers: { 'X-Stats-Meta': '1' } },
+        '/logs', { params, signal, headers: { 'X-Stats-Meta': '1' }, inlineErrorStatuses: LOG_LIST_UNAVAILABLE },
       );
       if (!queryGuardRef.current.isCurrent(signal)) return;
       setLogs(resp.data);
@@ -313,14 +338,14 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
       setStats({ total_cost, success_count, fail_count, _stats_meta });
     } catch (e) {
       if (isRequestAborted(e) || !queryGuardRef.current.isCurrent(signal)) return;
-      setStats(null);
-      console.error(e);
+      clearResults();
+      setListUnavailable(isAxiosError(e) && LOG_LIST_UNAVAILABLE.includes(e.response?.status ?? 0));
     } finally {
       if (queryGuardRef.current.isCurrent(signal)) {
         setLoading(false);
       }
     }
-  }, [page, pageSize, modelFilter, searchKeyword, userFilter, statusFilter, statusCodeFilter, dateRange, routerEp, actionTypeFilter, userGroupFilter, resetDetailCache]);
+  }, [page, pageSize, modelFilter, searchKeyword, userFilter, statusFilter, statusCodeFilter, dateRange, routerEp, actionTypeFilter, userGroupFilter, resetDetailCache, clearResults]);
 
 
 
@@ -770,10 +795,7 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
                 value={actionTypeFilter}
                 isLight={_isLight}
                 themeToken={themeToken}
-                onChange={(v: string) => {
-                  setActionTypeFilter(v);
-                  setPage(1);
-                }}
+                onChange={changeLogType}
                 options={[
                   { value: '视觉', label: t('logs.type_vision', '视觉'), icon: <ImageIcon size={14} /> },
                   { value: '聊天', label: t('logs.type_chat', '聊天'), icon: <MessageSquare size={14} /> },
@@ -908,7 +930,12 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
           </Space>
         </div>
 
-      {screens.xs ? (
+      {listUnavailable ? (
+        <div role="status" style={{ textAlign: 'center', padding: 24 }}>
+          <Text type="secondary">{t('logs.list_unavailable', '日志列表暂时无法加载，请稍后重试。')}</Text>
+          <Button type="link" onClick={() => fetchLogs()}>{t('logs.retry', '重试')}</Button>
+        </div>
+      ) : screens.xs ? (
         <MobileCardList
           dataSource={logs}
           loading={loading}
@@ -1156,8 +1183,7 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
           <Button
             onClick={() => {
               localStorage.setItem('default_log_type', tempDefaultType);
-              setActionTypeFilter(tempDefaultType);
-              setPage(1);
+              changeLogType(tempDefaultType);
               message.success(t('logs.default_type_saved', '默认日志类型配置已保存'));
               setIsSettingsModalVisible(false);
             }}

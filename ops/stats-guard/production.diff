@@ -68,7 +68,7 @@
 -    );
 -    let billing_ingress = billing_pipeline.ingress();
 -
-+    anyhow::ensure!(config_data.host == "127.0.0.1" && config_data.port == 39621);
++    anyhow::ensure!(config_data.host == "127.0.0.1" && matches!(config_data.port, 39621 | 39622));
 +    anyhow::ensure!(std::env::var("JWT_SECRET").ok().as_deref() == Some(config_data.jwt_secret.as_str()));
 +    anyhow::ensure!(std::env::var("DATABASE_URL").ok().as_deref() == Some(config_data.database_url.as_str()));
 +    anyhow::ensure!(std::env::var("CORS_ORIGINS").unwrap_or_default().trim().is_empty());
@@ -337,7 +337,7 @@
 -        }
 -    }
 -
-+    let listener=tokio::net::TcpListener::bind(("127.0.0.1",39621)).await?;
++    let listener=tokio::net::TcpListener::bind(("127.0.0.1",state.config.port)).await?;
 +    let app = api::report_router(state);
 +    axum::serve(listener,app).with_graceful_shutdown(wait_for_shutdown_signal()).await?;
      Ok(())
@@ -510,7 +510,7 @@
 
      let mut q = query.clone();
      let allowed_target_user = resolve_log_query_scope(&state.db, &claims, &mut q).await?;
-@@ -455,76 +444,31 @@
+@@ -455,76 +444,34 @@
      } else {
          None
      };
@@ -572,7 +572,10 @@
 -        }
 +    let key=crate::report_guard::key(("logs",&claims.sub,&claims.role,allowed_target_user,&where_clause,&binds,&stats_owned))?;
 +    let sql=state.db.format_query(&deferred_join_page_sql(LOGS_LIST_SELECT,LOGS_LIST_JOINS,&where_clause,per_page+1,offset));
-+    let mut logs=fetch_logs_list_rows(&state.db,&sql,&binds).await.map_err(|_|crate::report_guard::busy())?;
++    let mut logs = fetch_logs_list_rows(&state.db, &sql, &binds).await.map_err(|err| {
++        tracing::warn!(sqlstate = ?err.as_database_error().and_then(|e| e.code()), "log list query failed");
++        AppError::ServiceUnavailable("日志列表暂时无法加载，请稍后重试。".into())
++    })?;
 +    let lower_bound=offset.saturating_add(logs.len() as i64);
 +    logs.truncate(per_page as usize);
 +    let mut allow_details=true;
@@ -706,3 +709,26 @@
      pub fn try_enqueue(&self, event: ConsumeEvent) -> bool {
          if self.closed.load(Ordering::Acquire) {
              return false;
+--- a/backend/src/error.rs
++++ b/backend/src/error.rs
+@@ -36,5 +36,8 @@
+     #[error("Rate limited: {0}")]
+     TooManyRequests(String),
+
++    #[error("Service unavailable: {0}")]
++    ServiceUnavailable(String),
++
+     #[error("Upstream error: {0}")]
+     UpstreamError(String),
+@@ -72,4 +75,5 @@
+             Self::Conflict(_) => 409,
+             Self::TooManyRequests(_) => 429,
++            Self::ServiceUnavailable(_) => 503,
+             Self::UpstreamError(_) | Self::Reqwest(_) => 502,
+             _ => 500,
+@@ -95,4 +99,5 @@
+             AppError::Conflict(msg) => (StatusCode::CONFLICT, msg, None, false),
+             AppError::TooManyRequests(msg) => (StatusCode::TOO_MANY_REQUESTS, msg, None, false),
++            AppError::ServiceUnavailable(msg) => (StatusCode::SERVICE_UNAVAILABLE, msg, None, false),
+             AppError::UpstreamError(msg) => (StatusCode::BAD_GATEWAY, msg, None, true),
+             AppError::UpstreamHttpError(status, msg, headers) => {
