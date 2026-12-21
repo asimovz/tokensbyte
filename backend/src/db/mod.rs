@@ -34,8 +34,8 @@ impl Database {
         let pool = loop {
             attempts += 1;
             match PgPoolOptions::new()
-                // PG 可用连接 297（max_connections=300 减 3 预留）；3 节点 x 50 = 150，加节点前需重算
-                .max_connections(50)
+                // 3 个接流进程 x 80 = 240；应用角色上限 260，扩容及滚动发布时需复核余量
+                .max_connections(80)
                 .acquire_timeout(std::time::Duration::from_secs(5))
                 .after_connect(|conn, _meta| {
                     Box::pin(async move {
@@ -77,7 +77,7 @@ impl Database {
             }
         };
 
-        eprintln!("✅ Database connection established (TIME ZONE=UTC).");
+        eprintln!("✅ Database connection established (TIME ZONE=UTC). pool_max={}", pool.options().get_max_connections());
         Ok(Self { pool })
     }
 
