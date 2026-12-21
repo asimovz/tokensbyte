@@ -299,6 +299,7 @@
     "duration_hm": "{{hours}} giờ {{minutes}} phút"
   },
   "logs": {
+    "range_hint": "Bắt buộc nhập thời gian bắt đầu và kết thúc, tối đa 1 tháng.",
     "list_unavailable": "Tạm thời không thể tải danh sách nhật ký. Vui lòng thử lại sau.",
     "retry": "Thử lại",
     "title": "Nhật ký cuộc gọi",

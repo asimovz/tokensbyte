@@ -370,6 +370,7 @@
     "duration_hm": "{{hours}}小時 {{minutes}}分鐘"
   },
   "logs": {
+    "range_hint": "起訖時間必填，查詢範圍不能超過 1 個月",
     "list_unavailable": "暫時無法載入日誌清單，請稍後再試。",
     "retry": "重試",
     "title": "日誌記錄",

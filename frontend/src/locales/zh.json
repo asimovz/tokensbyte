@@ -371,6 +371,7 @@
     "duration_hm": "{{hours}}小时 {{minutes}}分钟"
   },
   "logs": {
+    "range_hint": "起止时间必填，查询范围不能超过 1 个月",
     "list_unavailable": "日志列表暂时无法加载，请稍后重试。",
     "retry": "重试",
     "title": "日志记录",

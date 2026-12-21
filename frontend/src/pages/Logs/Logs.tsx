@@ -19,12 +19,10 @@ import useAuthStore from '../../store/auth';
 import { useThemeStore } from '../../store/theme';
 import type { RequestLog } from '../../types';
 import dayjs from 'dayjs';
-import utc from 'dayjs/plugin/utc';
-import { formatApiDateTime } from '../../utils/timedisplay';
-import { toDateRangeParams } from '../../utils/dateRangeParams';
+import { formatApiDateTime, resolveTimedisplay, timedisplayOffsetSuffix } from '../../utils/timedisplay';
+import { lastLogMinute, LOG_MINUTE_FORMAT, logDisplayZone, logRangeParams, todayInZone, type LogRange } from './logRange';
 import { useLogDetailLoader } from '../../hooks/useLogDetailLoader';
 import { parsePluginTagMeta } from '../../utils/pluginTagMeta';
-dayjs.extend(utc);
 
 const { RangePicker } = DatePicker;
 
@@ -61,15 +59,17 @@ type LogListFilters = {
   userFilter?: string;
   statusFilter?: string;
   statusCodeFilter?: string;
-  dateRange?: [any, any] | null;
+  dateRange: LogRange;
   actionTypeFilter?: string;
   routerEp?: string;
   userGroupFilter?: string;
 };
 
 /** 列表/导出共用查询条件（不含 page/per_page） */
-function buildLogListParams(f: LogListFilters): Record<string, unknown> {
-  const params: Record<string, unknown> = {};
+function buildLogListParams(f: LogListFilters, zone: string): Record<string, unknown> | null {
+  const bounds = logRangeParams(f.dateRange, zone);
+  if (!bounds) return null;
+  const params: Record<string, unknown> = { ...bounds };
   const model = f.modelFilter?.trim();
   if (model) params.model = model;
   if (f.routerEp) params.router_ep = f.routerEp;
@@ -85,20 +85,12 @@ function buildLogListParams(f: LogListFilters): Record<string, unknown> {
     const statusCode = parseStatusCodeFilter(f.statusCodeFilter);
     if (statusCode !== undefined) params.status_code = statusCode;
   }
-  Object.assign(params, toDateRangeParams(f.dateRange, true));
   if (f.actionTypeFilter && f.actionTypeFilter !== '全部') {
     params.action_type = f.actionTypeFilter;
   }
   return params;
 }
 
-/** overrides 显式传入 undefined 时覆盖当前值（勿用 ?? / !== undefined） */
-function pickFilter<T>(overrides: object | undefined, key: string, current: T): T {
-  if (overrides != null && Object.prototype.hasOwnProperty.call(overrides, key)) {
-    return (overrides as Record<string, unknown>)[key] as T;
-  }
-  return current;
-}
 
 
 const CopyButton: React.FC<{ text: string, color?: string }> = ({ text, color }) => {
@@ -220,7 +212,11 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
   const [userGroupFilter, setUserGroupFilter] = useState<string | undefined>(undefined);
   const [userLevels, setUserLevels] = useState<any[]>([]);
   const [allowDetails, setAllowDetails] = useState(true);
-  const [dateRange, setDateRange] = useState<[any, any] | null>(() => [dayjs().startOf('day'), dayjs().endOf('day')]);
+  const displayZone = resolveTimedisplay();
+  const zone = useMemo(() => logDisplayZone(displayZone), [displayZone]);
+  const [dateRange, setDateRange] = useState<LogRange>(() => todayInZone(zone));
+  const rangeHint = t('logs.range_hint', '起止时间必填，查询范围不能超过 1 个月');
+  const invalidRange = !useMemo(() => logRangeParams(dateRange, zone), [dateRange, zone]);
   const [exporting, setExporting] = useState(false);
   const [stats, setStats] = useState<LogStats | null>(null);
   const exactTotal = stats?._stats_meta?.exact_total !== false;
@@ -231,7 +227,6 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
   const [isSettingsModalVisible, setIsSettingsModalVisible] = useState(false);
   const [tempDefaultType, setTempDefaultType] = useState<string>('视觉');
   const queryGuardRef = useRef(new QueryGuard());
-  const skipNextEffectFetchRef = useRef(false);
   const rowIds = useMemo(() => logs.map((l) => l.id), [logs]);
   const {
     detailCache,
@@ -287,42 +282,24 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
       actionTypeFilter,
       routerEp,
       userGroupFilter,
-    }),
-    [modelFilter, searchKeyword, userFilter, statusFilter, statusCodeFilter, dateRange, actionTypeFilter, routerEp, userGroupFilter],
+    }, zone),
+    [modelFilter, searchKeyword, userFilter, statusFilter, statusCodeFilter, dateRange, actionTypeFilter, routerEp, userGroupFilter, zone],
   );
 
-  const fetchLogs = useCallback(async (overrides?: {
-    page?: number;
-    pageSize?: number;
-    modelFilter?: string;
-    searchKeyword?: string;
-    userFilter?: string | undefined;
-    statusFilter?: string | undefined;
-    statusCodeFilter?: string | undefined;
-    dateRange?: [any, any] | null;
-    actionTypeFilter?: string;
-    userGroupFilter?: string | undefined;
-  }) => {
+  const fetchLogs = useCallback(async () => {
+    const filters = buildParams();
+    if (!filters) {
+      queryGuardRef.current.dispose();
+      clearResults();
+      setListUnavailable(false);
+      setLoading(false);
+      return;
+    }
     const signal = queryGuardRef.current.begin();
     setLoading(true);
     setListUnavailable(false);
     try {
-      const o = overrides as object | undefined;
-      const params: Record<string, unknown> = {
-        page: overrides?.page ?? page,
-        per_page: overrides?.pageSize ?? pageSize,
-        ...buildLogListParams({
-          modelFilter: pickFilter(o, 'modelFilter', modelFilter),
-          searchKeyword: pickFilter(o, 'searchKeyword', searchKeyword),
-          userFilter: pickFilter(o, 'userFilter', userFilter),
-          statusFilter: pickFilter(o, 'statusFilter', statusFilter),
-          statusCodeFilter: pickFilter(o, 'statusCodeFilter', statusCodeFilter),
-          dateRange: pickFilter(o, 'dateRange', dateRange),
-          actionTypeFilter: pickFilter(o, 'actionTypeFilter', actionTypeFilter),
-          userGroupFilter: pickFilter(o, 'userGroupFilter', userGroupFilter),
-          routerEp,
-        }),
-      };
+      const params = { page, per_page: pageSize, ...filters };
 
       const resp = await request.get<unknown, LogStats & { data: RequestLog[]; total: number; allow_details?: boolean }>(
         '/logs', { params, signal, headers: { 'X-Stats-Meta': '1' }, inlineErrorStatuses: LOG_LIST_UNAVAILABLE },
@@ -345,14 +322,15 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
         setLoading(false);
       }
     }
-  }, [page, pageSize, modelFilter, searchKeyword, userFilter, statusFilter, statusCodeFilter, dateRange, routerEp, actionTypeFilter, userGroupFilter, resetDetailCache, clearResults]);
+  }, [page, pageSize, buildParams, resetDetailCache, clearResults]);
 
 
 
   const handleExport = async () => {
+    const params = buildParams();
+    if (!params) return;
     setExporting(true);
     try {
-      const params = buildParams();
       const resp = await request.get('/logs/export', {
         params,
         responseType: 'blob',
@@ -391,10 +369,6 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
   };
 
   useEffect(() => {
-    if (skipNextEffectFetchRef.current) {
-      skipNextEffectFetchRef.current = false;
-      return;
-    }
     fetchLogs();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [page, pageSize, actionTypeFilter, statusFilter, userGroupFilter]);
@@ -910,22 +884,33 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
             showSearch
             optionFilterProp="label"
           />
-          <RangePicker
-            value={dateRange}
-            placeholder={[t('logs.start_date', '开始时间'), t('logs.end_date', '结束时间')]}
-            onChange={(vals) => setDateRange(vals as [any, any] | null)}
-            showTime={{ format: 'HH:mm' }}
-            format="YYYY-MM-DD HH:mm"
-            className="font-size-12"
-            style={{ width: screens.xs ? '100%' : 380, fontSize: 12, height: 32 }}
-          />
+          <div style={{ width: screens.xs ? '100%' : 380 }}>
+            <RangePicker
+              value={dateRange}
+              allowClear={false}
+              allowEmpty={[false, false]}
+              placeholder={[t('logs.start_date', '开始时间'), t('logs.end_date', '结束时间')]}
+              onChange={setDateRange}
+              disabledDate={(date, { from, type }) =>
+                !!from && type === 'date' && date.isAfter(lastLogMinute(from), 'day')
+              }
+              showTime={{ format: 'HH:mm' }}
+              format={LOG_MINUTE_FORMAT}
+              status={invalidRange ? 'error' : undefined}
+              className="font-size-12"
+              style={{ width: '100%', fontSize: 12, height: 32 }}
+            />
+            <Text type={invalidRange ? 'danger' : 'secondary'} style={{ fontSize: 12 }} aria-live="polite">
+              {rangeHint}{timedisplayOffsetSuffix(zone)}
+            </Text>
+          </div>
           <Space size={8} style={{ marginLeft: screens.xs ? 0 : 'auto' }}>
-            <Button type="primary" icon={<Search size={14} />} onClick={() => fetchLogs()} loading={loading} disabled={loading} style={{ height: 32, borderRadius: 6, fontSize: 12, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>{t('logs.query', '查询')}</Button>
-            <Button icon={<RefreshCw size={14} />} onClick={() => fetchLogs()} loading={loading} disabled={loading} style={{ height: 32, borderRadius: 6, fontSize: 12, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>{t('common.refresh', '刷新')}</Button>
+            <Button type="primary" icon={<Search size={14} />} onClick={() => fetchLogs()} loading={loading} disabled={loading || invalidRange} style={{ height: 32, borderRadius: 6, fontSize: 12, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>{t('logs.query', '查询')}</Button>
+            <Button icon={<RefreshCw size={14} />} onClick={() => fetchLogs()} loading={loading} disabled={loading || invalidRange} style={{ height: 32, borderRadius: 6, fontSize: 12, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>{t('common.refresh', '刷新')}</Button>
             <Tooltip title={user?.role === 'admin'
               ? t('logs.export_tooltip', '根据当前筛选条件导出 CSV（上限10万条）')
               : t('logs.export_tooltip_self', '导出我自己的日志 CSV（上限10万条）')}>
-              <Button icon={<Download size={14} />} loading={exporting} disabled={loading} onClick={handleExport} style={{ height: 32, borderRadius: 6, fontSize: 12, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>{t('logs.export', '导出')}</Button>
+              <Button icon={<Download size={14} />} loading={exporting} disabled={loading || invalidRange} onClick={handleExport} style={{ height: 32, borderRadius: 6, fontSize: 12, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>{t('logs.export', '导出')}</Button>
             </Tooltip>
           </Space>
         </div>

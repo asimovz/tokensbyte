@@ -281,6 +281,7 @@
     "duration_hm": "{{hours}}時間 {{minutes}}分"
   },
   "logs": {
+    "range_hint": "開始・終了日時は必須です。最長 1 か月です。",
     "list_unavailable": "ログ一覧を読み込めません。しばらくしてから再試行してください。",
     "retry": "再試行",
     "title": "ログクエリ",

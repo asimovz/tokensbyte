@@ -372,6 +372,7 @@
     "duration_hm": "{{hours}}h {{minutes}}m"
   },
   "logs": {
+    "range_hint": "Both dates are required. Maximum range: 1 month.",
     "list_unavailable": "Unable to load logs right now. Please try again later.",
     "retry": "Retry",
     "title": "Request Logs",
