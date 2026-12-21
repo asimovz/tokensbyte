@@ -141,7 +141,7 @@ pub async fn get_model_billing_rule(
     let rule_id = if let Some(m) = db_model {
         m.billing_rule_id?
     } else {
-        let model = find_active_model_exact(state, model_id, None, channel).await?;
+        let model = find_active_model_exact(state, model_id, None, channel).await.ok()??;
         model.billing_rule_id?
     };
     let mut rule: crate::models::BillingRule = sqlx::query_as(
@@ -168,7 +168,7 @@ pub async fn find_active_model_exact(
     model_id: &str,
     category: Option<&str>,
     channel: Option<&crate::models::Channel>,
-) -> Option<crate::models::Model> {
+) -> AppResult<Option<crate::models::Model>> {
     // category 过滤条件（参数化绑定防止 SQL 注入）
     let cat_filter = if category.is_some() {
         " AND t.name = ?"
@@ -187,7 +187,8 @@ pub async fn find_active_model_exact(
         query = query.bind(cat);
     }
     let mut candidates: Vec<crate::models::Model> =
-        query.fetch_all(&state.db.pool).await.unwrap_or_default();
+        query.fetch_all(&state.db.pool).await
+            .map_err(|e| AppError::routing_read("model_exact", e))?;
 
     if candidates.is_empty() && category.is_some() {
         let fallback_sql = "SELECT m.*, t.name AS type_name FROM models m LEFT JOIN model_types t ON m.type_id = t.id WHERE m.model_id = ? AND m.is_active = 1 ORDER BY m.id";
@@ -195,11 +196,11 @@ pub async fn find_active_model_exact(
             .bind(model_id)
             .fetch_all(&state.db.pool)
             .await
-            .unwrap_or_default();
+            .map_err(|e| AppError::routing_read("model_fallback", e))?;
     }
 
     if candidates.is_empty() {
-        return None;
+        return Ok(None);
     }
 
     // 2. 如果提供了渠道，且存在多个候选模型，尝试精确匹配渠道包含的 mid
@@ -208,27 +209,27 @@ pub async fn find_active_model_exact(
         if !ch_models.is_empty() {
             // 优先匹配 mid（精确锁定唯一模型记录及其关联计费规则）
             if let Some(exact) = candidates.iter().find(|m| ch_models.contains(&m.mid)) {
-                return Some(exact.clone());
+                return Ok(Some(exact.clone()));
             }
             // 兜底匹配 model_id
             if let Some(exact) = candidates.iter().find(|m| ch_models.contains(&m.model_id)) {
-                return Some(exact.clone());
+                return Ok(Some(exact.clone()));
             }
         }
     }
 
     // 3. 默认返回第一个（ORDER BY m.id 保证确定性）
-    Some(candidates.into_iter().next().unwrap())
+    Ok(candidates.into_iter().next())
 }
 
 /// 根据 mid 查找处于激活状态的模型数据
-pub async fn find_active_model_by_mid(state: &AppState, mid: &str) -> Option<crate::models::Model> {
+pub async fn find_active_model_by_mid(state: &AppState, mid: &str) -> AppResult<Option<crate::models::Model>> {
     let sql = "SELECT m.*, t.name AS type_name FROM models m LEFT JOIN model_types t ON m.type_id = t.id WHERE m.mid = ? AND m.is_active = 1 LIMIT 1";
     sqlx::query_as(&state.db.format_query(sql))
         .bind(mid)
         .fetch_optional(&state.db.pool)
         .await
-        .unwrap_or(None)
+        .map_err(|e| AppError::routing_read("model_by_mid", e))
 }
 
 // ── Access Check ────────────────────────────────────────────────
@@ -354,7 +355,7 @@ pub async fn check_access_with_model(
     let db_model = if let Some(m) = pre_fetched_model {
         Some(m)
     } else {
-        find_active_model_exact(state, model, category, channel).await
+        find_active_model_exact(state, model, category, channel).await?
     };
 
     // 获取真实分类
@@ -513,7 +514,9 @@ pub async fn select_channel_with_db(
     {
         Ok(ch) => Ok(ch),
         Err(e) => {
-            if log_miss {
+            // A failed route read already has a sanitized diagnostic. Do not queue
+            // another connection checkout to log a fictitious channel miss.
+            if log_miss && !matches!(e, AppError::RoutingUnavailable) {
                 let msg = if let AppError::NotFound(ref m) = e {
                     m.clone()
                 } else {

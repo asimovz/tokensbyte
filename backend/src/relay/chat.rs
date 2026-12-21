@@ -101,19 +101,16 @@ pub async fn chat_completions(
             raw_path,
             Some(&channel),
             db_model.as_ref(),
+            true,
         )
         .await
         {
-            Some(r) => r,
-            None => {
-                if forward::model_has_forward_rules(&state, model).await {
-                    // 业务侧错误，不可 HA 续试（continue 不 bump 会空转）
-                    ha.on_access_err(AppError::BadRequest(format!(
-                        "模型 '{}' 不支持当前接口，请检查模型对应的转发规则",
-                        model
-                    )));
-                    break;
-                }
+            Err(e) => {
+                ha.on_access_err(e);
+                break;
+            }
+            Ok(Some(r)) => r,
+            Ok(None) => {
                 forward::infer_forward_from_base_url(
                     &channel.base_url,
                     &resolved_cat,
@@ -723,11 +720,16 @@ pub async fn responses_create(
             raw_path,
             Some(&channel),
             db_model.as_ref(),
+            false,
         )
         .await
         {
-            Some(r) => r,
-            None => {
+            Err(e) => {
+                ha.on_access_err(e);
+                break;
+            }
+            Ok(Some(r)) => r,
+            Ok(None) => {
                 let url_lower = channel.base_url.to_lowercase();
                 if url_lower.contains("volces.com") || url_lower.contains("volcengine") {
                     forward::make_forward("volcengine_chat", "/api/v3/responses", "bearer")

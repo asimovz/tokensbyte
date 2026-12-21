@@ -1594,7 +1594,7 @@ pub async fn volcengine_task_cancel(
 
     // 3. 与选渠/轮询同源水合（channel_config_id 还原 HA 子配）
     let channel = super::router::fetch_channel(&state, channel_id, log_cfg_id)
-        .await
+        .await?
         .ok_or_else(|| AppError::BadRequest("任务对应的渠道不存在或已被删除".to_string()))?;
 
     // 4. 构建上游 DELETE 请求
@@ -1757,7 +1757,7 @@ pub async fn volcengine_task_list(
     let (cid, log_cfg_id) =
         ch_row.ok_or_else(|| AppError::BadRequest("未找到可用的火山方舟视频渠道".to_string()))?;
     let channel = super::router::fetch_channel(&state, cid, log_cfg_id)
-        .await
+        .await?
         .ok_or_else(|| AppError::BadRequest("渠道不存在或已被删除".to_string()))?;
 
     // 3. 构建上游请求 URL（附加用户的 task_ids 作为过滤条件）

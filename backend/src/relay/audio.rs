@@ -141,18 +141,16 @@ pub async fn audio_speech(
             &entry_path,
             Some(&channel),
             db_model.as_ref(),
+            true,
         )
         .await
         {
-            Some(r) => r,
-            None => {
-                if forward::model_has_forward_rules(&state, model).await {
-                    ha.on_access_err(AppError::BadRequest(format!(
-                        "模型 '{}' 不支持当前接口，请检查模型对应的转发规则",
-                        model
-                    )));
-                    break;
-                }
+            Err(e) => {
+                ha.on_access_err(e);
+                break;
+            }
+            Ok(Some(r)) => r,
+            Ok(None) => {
                 forward::infer_forward_from_base_url(
                     &channel.base_url,
                     &resolved_cat,

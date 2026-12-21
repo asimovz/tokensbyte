@@ -505,7 +505,7 @@ async fn translate_content(
     .await?;
 
     let channel = match channel_id {
-        Some(id) => crate::relay::router::fetch_channel(&state, id, None).await,
+        Some(id) => crate::relay::router::fetch_channel(&state, id, None).await?,
         None => None,
     }
     .ok_or_else(|| {

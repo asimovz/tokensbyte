@@ -36,6 +36,10 @@ pub enum AppError {
     #[error("Rate limited: {0}")]
     TooManyRequests(String),
 
+    /// Local routing metadata was unavailable, not a vendor or client failure.
+    #[error("Routing service temporarily unavailable")]
+    RoutingUnavailable,
+
     #[error("Upstream error: {0}")]
     UpstreamError(String),
 
@@ -60,6 +64,19 @@ pub enum AppError {
 }
 
 impl AppError {
+    pub(crate) fn routing_read(stage: &'static str, err: sqlx::Error) -> Self {
+        // Keep diagnostics out of the client response and never log query parameters.
+        let kind = match err {
+            sqlx::Error::PoolTimedOut => "pool_timeout",
+            sqlx::Error::PoolClosed => "pool_closed",
+            sqlx::Error::Io(_) => "io",
+            sqlx::Error::Database(_) => "database",
+            _ => "read",
+        };
+        tracing::error!("[RoutingUnavailable] stage={} kind={}", stage, kind);
+        Self::RoutingUnavailable
+    }
+
     /// 供 HA failover 等逻辑读取对外/上游关联状态码；未知则按网关错误 502
     pub fn http_status(&self) -> u16 {
         match self {
@@ -71,6 +88,7 @@ impl AppError {
             Self::BadRequest(_) => 400,
             Self::Conflict(_) => 409,
             Self::TooManyRequests(_) => 429,
+            Self::RoutingUnavailable => 503,
             Self::UpstreamError(_) | Self::Reqwest(_) => 502,
             _ => 500,
         }
@@ -94,6 +112,12 @@ impl IntoResponse for AppError {
             AppError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg, None, false),
             AppError::Conflict(msg) => (StatusCode::CONFLICT, msg, None, false),
             AppError::TooManyRequests(msg) => (StatusCode::TOO_MANY_REQUESTS, msg, None, false),
+            AppError::RoutingUnavailable => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                AppError::RoutingUnavailable.to_string(),
+                None,
+                false,
+            ),
             AppError::UpstreamError(msg) => (StatusCode::BAD_GATEWAY, msg, None, true),
             AppError::UpstreamHttpError(status, msg, headers) => {
                 let status_code = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);

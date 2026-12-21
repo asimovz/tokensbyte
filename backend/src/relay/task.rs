@@ -533,7 +533,7 @@ pub async fn task_status(
 
     // 与选渠同源水合（channel_config_id 还原 HA 子配）
     let channel = super::router::fetch_channel(&state, log.channel_id, log.channel_config_id)
-        .await
+        .await?
         .ok_or_else(|| AppError::BadRequest("渠道不存在".into()))?;
 
     // 模型一次查出，转发规则与结算共用
@@ -543,7 +543,7 @@ pub async fn task_status(
         category_hint(&log.category),
         Some(&channel),
     )
-    .await;
+    .await?;
 
     let mut resolved = match forward::resolve_forward_rule(
         &state,
@@ -552,8 +552,9 @@ pub async fn task_status(
         category_to_entry_path(&log.category),
         Some(&channel),
         db_model.as_ref(),
+        false,
     )
-    .await
+    .await?
     {
         Some(r) => r,
         None => forward::infer_forward_from_base_url(&channel.base_url, &log.category, None),
@@ -1111,7 +1112,7 @@ pub async fn sync_single_task(state: &Arc<AppState>, log_id: i64) -> anyhow::Res
     }
 
     let channel = super::router::fetch_channel(state, log.channel_id, log.channel_config_id)
-        .await
+        .await?
         .ok_or_else(|| anyhow::anyhow!("渠道不存在"))?;
 
     let entry_path = category_to_entry_path(&log.category);
@@ -1123,7 +1124,7 @@ pub async fn sync_single_task(state: &Arc<AppState>, log_id: i64) -> anyhow::Res
         category_hint(&log.category),
         Some(&channel),
     )
-    .await;
+    .await?;
 
     let mut resolved = forward::resolve_forward_rule(
         state,
@@ -1132,8 +1133,9 @@ pub async fn sync_single_task(state: &Arc<AppState>, log_id: i64) -> anyhow::Res
         entry_path,
         Some(&channel),
         db_model.as_ref(),
+        false,
     )
-    .await
+    .await?
     .unwrap_or_else(|| {
         forward::infer_forward_from_base_url(&channel.base_url, &log.category, None)
     });
@@ -1436,7 +1438,10 @@ async fn settle_success(
             Some(category)
         };
         owned_model =
-            super::proxy::find_active_model_exact(state, model_name, cat_hint, Some(channel)).await;
+            match super::proxy::find_active_model_exact(state, model_name, cat_hint, Some(channel)).await {
+                Ok(model) => model,
+                Err(_) => return false, // Keep the reservation for a later poll.
+            };
         owned_model.as_ref()
     };
 

@@ -87,7 +87,7 @@ pub async fn video_generations(
 
         if let Some(m) = mid {
             // 通过固定不可变的 mid 反查数据库，获取用户自定义修改后当前处于激活状态的模型
-            if let Some(model_data) = proxy::find_active_model_by_mid(&state, m).await {
+            if let Some(model_data) = proxy::find_active_model_by_mid(&state, m).await? {
                 model_opt = Some(model_data.model_id.clone());
                 db_model_from_mid = Some(model_data);
                 category = "视频增强";
@@ -178,18 +178,16 @@ pub async fn video_generations(
             &entry_path,
             Some(&channel),
             db_model.as_ref(),
+            true,
         )
         .await
         {
-            Some(r) => r,
-            None => {
-                if forward::model_has_forward_rules(&state, billing_model).await {
-                    ha.on_access_err(AppError::BadRequest(format!(
-                        "模型 '{}' 不支持当前接口，请检查模型对应的转发规则",
-                        billing_model
-                    )));
-                    break;
-                }
+            Err(e) => {
+                ha.on_access_err(e);
+                break;
+            }
+            Ok(Some(r)) => r,
+            Ok(None) => {
                 forward::infer_forward_from_base_url(
                     &channel.base_url,
                     &resolved_cat,
@@ -278,14 +276,20 @@ pub async fn video_generations(
                 cascade_scene.unwrap_or("-")
             );
 
-            let volc_db_model = proxy::find_active_model_by_mid(&state, volc_mid)
-                .await
-                .ok_or_else(|| {
-                    AppError::NotFound(format!(
+            let volc_db_model = match proxy::find_active_model_by_mid(&state, volc_mid).await {
+                Ok(Some(m)) => m,
+                Ok(None) => {
+                    ha.on_select_err(AppError::NotFound(format!(
                         "预置画质增强模型 (mid: {}) 未在系统启用或未激活",
                         volc_mid
-                    ))
-                })?;
+                    )));
+                    break;
+                }
+                Err(e) => {
+                    ha.on_select_err(e);
+                    break;
+                }
+            };
             let volc_model_id = volc_db_model.model_id.as_str();
 
             let volc_channel = match proxy::select_channel_with_db(
@@ -297,7 +301,7 @@ pub async fn video_generations(
                 &entry_path,
                 Some(&volc_db_model),
                 &[],
-                true,
+                !ha.had_upstream,
                 Some("视频增强"),
             )
             .await
@@ -308,26 +312,33 @@ pub async fn video_generations(
                         "[Cascade S2 Error] 级联画质增强专属渠道获取失败! 模型='{}' 分组='{}' 等级='{}' MIDs={:?} 错误={:?}",
                         volc_model_id, ctx.user_group, ctx.level_id, Some(vec![volc_db_model.mid.clone()]), e
                     );
-                    return Err(e);
+                    ha.on_select_err(e);
+                    break;
                 }
             };
 
-            let mut enhance_resolved = forward::resolve_forward_rule(
+            let mut enhance_resolved = match forward::resolve_forward_rule(
                 &state,
                 volc_model_id,
                 "视频增强",
                 &entry_path,
                 Some(&volc_channel),
                 Some(&volc_db_model),
+                false,
             )
             .await
-            .unwrap_or_else(|| {
-                forward::infer_forward_from_base_url(
+            {
+                Err(e) => {
+                    ha.on_access_err(e);
+                    break;
+                }
+                Ok(Some(r)) => r,
+                Ok(None) => forward::infer_forward_from_base_url(
                     &volc_channel.base_url,
                     "视频增强",
                     Some(&volc_db_model),
-                )
-            });
+                ),
+            };
             forward::apply_channel_provider(&mut enhance_resolved, &volc_channel);
             let (volc_final_model, _) =
                 router::resolve_model(&volc_channel, volc_model_id, Some(&volc_db_model), None);

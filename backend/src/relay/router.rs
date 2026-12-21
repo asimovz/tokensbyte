@@ -68,7 +68,7 @@ pub async fn select_channel(
         .bind(model)
         .fetch_all(&state.db.pool)
         .await
-        .unwrap_or_default();
+        .map_err(|e| AppError::routing_read("channel_mids", e))?;
         &owned_mids
     };
 
@@ -136,7 +136,8 @@ pub async fn select_channel(
     // 绑定 user_groups LIKE 参数
     query = query.bind(format!("%\"{}\"%", user_group));
     query = query.bind(format!("%\"{}\"%", level_id));
-    let channels: Vec<Channel> = query.fetch_all(&state.db.pool).await?;
+    let channels: Vec<Channel> = query.fetch_all(&state.db.pool).await
+        .map_err(|e| AppError::routing_read("channels", e))?;
 
     tracing::info!(
         "[SelectChannel] 库候选数={} 渠道id={:?}",
@@ -165,7 +166,7 @@ pub async fn select_channel(
         .bind(&preset_ids)
         .fetch_all(&state.db.pool)
         .await
-        .unwrap_or_default();
+        .map_err(|e| AppError::routing_read("channel_presets", e))?;
         for p in &presets {
             if p.status != 1 || !p.has_available_quota(&tz_name, &now_week, &now_month) {
                 unusable_presets.insert(p.id);
@@ -270,7 +271,8 @@ pub async fn select_channel(
         )
         .bind(&sub_channel_ids)
         .fetch_all(&state.db.pool)
-        .await?;
+        .await
+        .map_err(|e| AppError::routing_read("ha_subchannels", e))?;
 
         let group_id = picked.id;
         sub_configs = sub_configs
@@ -337,7 +339,7 @@ pub async fn select_channel(
 
     // 4. Resolve preset (channel config template)
     if let Some(pid) = ch.preset_id {
-        if let Ok(Some(preset)) = sqlx::query_as::<_, crate::models::ChannelConfig>(
+        if let Some(preset) = sqlx::query_as::<_, crate::models::ChannelConfig>(
             &state
                 .db
                 .format_query("SELECT * FROM channel_configs WHERE id = ?"),
@@ -345,6 +347,7 @@ pub async fn select_channel(
         .bind(pid)
         .fetch_optional(&state.db.pool)
         .await
+        .map_err(|e| AppError::routing_read("selected_preset", e))?
         {
             if preset.status != 1 {
                 tracing::warn!("[SelectChannel] 预设已禁用 渠道={} 预设id={}", ch.id, pid);
@@ -373,8 +376,8 @@ pub async fn select_channel(
     }
 
     // 5. 画质增强凭证集成：从 config 中的凭证 ID 实时查询最新密钥（保证插件端修改凭证后渠道分组数据一致）
-    apply_volcengine_credential(state, &mut ch).await;
-    apply_comfyui_channel(state, &mut ch).await;
+    apply_volcengine_credential(state, &mut ch).await?;
+    apply_comfyui_channel(state, &mut ch).await?;
 
     tracing::info!(
         "[SelectChannel] 选中 渠道id={} 上游YID={} 名称='{}' 类型={} 子渠标识={:?} 地址={}",
@@ -462,16 +465,17 @@ pub async fn fetch_channel(
     state: &crate::AppState,
     channel_id: i64,
     channel_config_id: Option<i32>,
-) -> Option<Channel> {
-    let mut ch: Channel =
+) -> AppResult<Option<Channel>> {
+    let ch: Option<Channel> =
         sqlx::query_as(&state.db.format_query("SELECT * FROM channels WHERE id = ?"))
             .bind(channel_id)
             .fetch_optional(&state.db.pool)
             .await
-            .ok()??;
+            .map_err(|e| AppError::routing_read("reload_channel", e))?;
+    let Some(mut ch) = ch else { return Ok(None); };
 
-    hydrate_for_reload(state, &mut ch, channel_config_id).await;
-    Some(ch)
+    hydrate_for_reload(state, &mut ch, channel_config_id).await?;
+    Ok(Some(ch))
 }
 
 /// 重载路径水合：channel_config_id → 父行 preset_id → volc。
@@ -480,9 +484,9 @@ async fn hydrate_for_reload(
     state: &crate::AppState,
     ch: &mut crate::models::Channel,
     channel_config_id: Option<i32>,
-) {
+) -> AppResult<()> {
     if let Some(cid) = channel_config_id {
-        if let Ok(Some(cfg)) = sqlx::query_as::<_, crate::models::ChannelConfig>(
+        if let Some(cfg) = sqlx::query_as::<_, crate::models::ChannelConfig>(
             &state
                 .db
                 .format_query("SELECT * FROM channel_configs WHERE id = ?"),
@@ -490,15 +494,16 @@ async fn hydrate_for_reload(
         .bind(cid as i64)
         .fetch_optional(&state.db.pool)
         .await
+        .map_err(|e| AppError::routing_read("reload_config", e))?
         {
             apply_reload_cfg(ch, &cfg);
-            apply_volcengine_credential(state, ch).await;
-            apply_comfyui_channel(state, ch).await;
-            return;
+            apply_volcengine_credential(state, ch).await?;
+            apply_comfyui_channel(state, ch).await?;
+            return Ok(());
         }
     }
     if let Some(pid) = ch.preset_id {
-        if let Ok(Some(preset)) = sqlx::query_as::<_, crate::models::ChannelConfig>(
+        if let Some(preset) = sqlx::query_as::<_, crate::models::ChannelConfig>(
             &state
                 .db
                 .format_query("SELECT * FROM channel_configs WHERE id = ?"),
@@ -506,12 +511,14 @@ async fn hydrate_for_reload(
         .bind(pid)
         .fetch_optional(&state.db.pool)
         .await
+        .map_err(|e| AppError::routing_read("reload_config", e))?
         {
             apply_config_base(ch, &preset);
         }
     }
-    apply_volcengine_credential(state, ch).await;
-    apply_comfyui_channel(state, ch).await;
+    apply_volcengine_credential(state, ch).await?;
+    apply_comfyui_channel(state, ch).await?;
+    Ok(())
 }
 
 /// 解析最终上游模型名（全站唯一入口）。
@@ -621,9 +628,9 @@ fn res_alias_in_map(
 pub(crate) async fn apply_volcengine_credential(
     state: &crate::AppState,
     ch: &mut crate::models::Channel,
-) {
+) -> AppResult<()> {
     if ch.provider_type != "volcengine" {
-        return;
+        return Ok(());
     }
     let cred_id = match serde_json::from_str::<serde_json::Value>(&ch.config)
         .ok()
@@ -633,13 +640,13 @@ pub(crate) async fn apply_volcengine_credential(
                 .map(|s| s.to_string())
         }) {
         Some(id) => id,
-        None => return,
+        None => return Ok(()),
     };
     let keys_str: Option<String> = sqlx::query_scalar(
         &state.db.format_query(
             "SELECT config_value FROM plugin_configs WHERE plugin_name = 'volcengine_enhance' AND config_key = 'keys'"
         )
-    ).fetch_optional(&state.db.pool).await.ok().flatten();
+    ).fetch_optional(&state.db.pool).await.map_err(|e| AppError::routing_read("volc_credential", e))?;
     if let Some(ref ks) = keys_str {
         if let Ok(keys) = serde_json::from_str::<Vec<serde_json::Value>>(ks) {
             if let Some(k) = keys
@@ -659,12 +666,13 @@ pub(crate) async fn apply_volcengine_credential(
             }
         }
     }
+    Ok(())
 }
 
 #[cfg(feature = "plugin_comfyui")]
-pub(crate) async fn apply_comfyui_channel(state: &crate::AppState, ch: &mut crate::models::Channel) {
+pub(crate) async fn apply_comfyui_channel(state: &crate::AppState, ch: &mut crate::models::Channel) -> AppResult<()> {
     if ch.provider_type != "comfyui" {
-        return;
+        return Ok(());
     }
     let cfg = serde_json::from_str::<serde_json::Value>(&ch.config).unwrap_or(serde_json::Value::Null);
     let server_id = crate::relay::forward::parse_comfyui_server_ids(&cfg)
@@ -678,8 +686,7 @@ pub(crate) async fn apply_comfyui_channel(state: &crate::AppState, ch: &mut crat
         .bind(sid)
         .fetch_optional(&state.db.pool)
         .await
-        .ok()
-        .flatten()
+        .map_err(|e| AppError::routing_read("comfy_server", e))?
     } else if let Some(wid) = workflow_id {
         sqlx::query_scalar(&state.db.format_query(
             "SELECT s.base_url FROM comfyui_workflows w \
@@ -689,15 +696,15 @@ pub(crate) async fn apply_comfyui_channel(state: &crate::AppState, ch: &mut crat
         .bind(wid)
         .fetch_optional(&state.db.pool)
         .await
-        .ok()
-        .flatten()
+        .map_err(|e| AppError::routing_read("comfy_server", e))?
     } else {
         None
     };
     if let Some(u) = url {
         ch.base_url = u;
     }
+    Ok(())
 }
 
 #[cfg(not(feature = "plugin_comfyui"))]
-pub(crate) async fn apply_comfyui_channel(_: &crate::AppState, _: &mut crate::models::Channel) {}
+pub(crate) async fn apply_comfyui_channel(_: &crate::AppState, _: &mut crate::models::Channel) -> AppResult<()> { Ok(()) }

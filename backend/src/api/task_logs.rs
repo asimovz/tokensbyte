@@ -405,7 +405,7 @@ pub async fn cancel_task_log(
     }
 
     let channel = crate::relay::router::fetch_channel(&state, channel_id, log_cfg_id)
-        .await
+        .await?
         .ok_or_else(|| AppError::BadRequest("任务对应的渠道不存在或已被删除".to_string()))?;
 
     let url = crate::relay::url_utils::join_url(

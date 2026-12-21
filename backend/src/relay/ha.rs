@@ -477,7 +477,7 @@ impl HaAttempt {
 
     /// 选渠失败：尚无上游交互时用选渠错误作为对外文案
     pub fn on_select_err(&mut self, e: AppError) {
-        if !self.had_upstream {
+        if !self.had_upstream || matches!(e, AppError::RoutingUnavailable) {
             self.last_err = e;
         }
     }
@@ -688,7 +688,8 @@ impl HaAttempt {
         }
         self.save(ctx.state).await;
 
-        if is_access_side_err(&self.last_err) {
+        // Keep first-attempt settlement/audit above even if the next route could not be read.
+        if matches!(self.last_err, AppError::RoutingUnavailable) || is_access_side_err(&self.last_err) {
             return self.last_err;
         }
         match self.first {

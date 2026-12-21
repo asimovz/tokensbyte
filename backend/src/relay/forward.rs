@@ -238,7 +238,8 @@ pub async fn resolve_forward_rule(
     request_path: &str,
     channel: Option<&crate::models::Channel>,
     db_model: Option<&crate::models::Model>,
-) -> Option<ResolvedForward> {
+    reject_path_mismatch: bool,
+) -> AppResult<Option<ResolvedForward>> {
     // 根据模型类别定义标准的 OpenAI 基准路径
     let openai_path = super::proxy::category_endpoint(Some(category));
 
@@ -248,12 +249,12 @@ pub async fn resolve_forward_rule(
         m
     } else {
         owned_model =
-            super::proxy::find_active_model_exact(state, model_id, Some(category), channel).await;
+            super::proxy::find_active_model_exact(state, model_id, Some(category), channel).await?;
         match owned_model.as_ref() {
             Some(m) => m,
             None => {
                 tracing::info!("[Forward] 未找到模型 模型='{}' 类别={}", model_id, category);
-                return None;
+                return Ok(None);
             }
         }
     };
@@ -288,7 +289,8 @@ pub async fn resolve_forward_rule(
         for id in &rule_ids {
             q = q.bind(id);
         }
-        rules = q.fetch_all(&state.db.pool).await.unwrap_or_default();
+        rules = q.fetch_all(&state.db.pool).await
+            .map_err(|e| AppError::routing_read("forward_rules", e))?;
         if rules.is_empty() {
             tracing::warn!("[Forward] 未找到规则 规则IDs={:?}", rule_ids);
         }
@@ -368,7 +370,17 @@ pub async fn resolve_forward_rule(
         }
     }
     // 如果未找到与请求路径严格匹配的规则，则拒绝匹配（不再兜底回落到第一条规则）
-    let rule = best?;
+    let Some(rule) = best else {
+        // Only the exact, successfully read model can establish a path mismatch.
+        // Never re-query by non-unique model_id or fall back after a failed read.
+        if reject_path_mismatch && !rule_ids.is_empty() {
+            return Err(AppError::BadRequest(format!(
+                "模型 '{}' 不支持当前接口，请检查模型对应的转发规则",
+                model_id
+            )));
+        }
+        return Ok(None);
+    };
 
     // 5. 统一通过 parse_forward_config 解析 config_json → ResolvedForward
     //    新增字段只需修改 parse_forward_config，此处无需变动
@@ -396,29 +408,7 @@ pub async fn resolve_forward_rule(
         resolved.content_to_prompt,
         model.mid
     );
-    Some(resolved)
-}
-
-/// 快速检查模型是否绑定了转发规则（不做路径匹配）。
-/// 配合 resolve_forward_rule 使用：当 resolve 返回 None 时，
-/// 若此函数返回 true 说明模型绑定了规则但入口路径不匹配，应拒绝请求。
-pub async fn model_has_forward_rules(state: &AppState, model_id: &str) -> bool {
-    let ids: Option<String> =
-        sqlx::query_scalar(&state.db.format_query(
-            "SELECT forward_rule_ids FROM models WHERE model_id = ? AND is_active = 1",
-        ))
-        .bind(model_id)
-        .fetch_optional(&state.db.pool)
-        .await
-        .unwrap_or(None);
-
-    match ids {
-        Some(s) => {
-            let arr: Vec<i64> = serde_json::from_str(&s).unwrap_or_default();
-            !arr.is_empty()
-        }
-        None => false,
-    }
+    Ok(Some(resolved))
 }
 
 /// 根据渠道 base_url 修正已解析的 target_type。

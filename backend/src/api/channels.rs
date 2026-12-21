@@ -389,7 +389,7 @@ pub async fn test_channel(
     Json(req): Json<crate::models::TestChannelRequest>,
 ) -> AppResult<Json<serde_json::Value>> {
     let mut channel = crate::relay::router::fetch_channel(&state, id, None)
-        .await
+        .await?
         .ok_or_else(|| crate::error::AppError::NotFound("渠道不存在".to_string()))?;
 
     let mut channel_config_id: Option<i64> = None;
@@ -403,8 +403,7 @@ pub async fn test_channel(
             )
             .bind(sub_id)
             .fetch_optional(&state.db.pool)
-            .await
-            .unwrap_or(None);
+            .await?;
 
             if let Some(cfg) = sub_config {
                 // 测试指定子上游时校验其额度（站点时区，与线上扣费一致）
@@ -421,8 +420,8 @@ pub async fn test_channel(
                     ));
                 }
                 crate::relay::router::apply_ha_sub_mapped(&mut channel, &cfg);
-                crate::relay::router::apply_volcengine_credential(&state, &mut channel).await;
-                crate::relay::router::apply_comfyui_channel(&state, &mut channel).await;
+                crate::relay::router::apply_volcengine_credential(&state, &mut channel).await?;
+                crate::relay::router::apply_comfyui_channel(&state, &mut channel).await?;
                 channel_config_id = Some(sub_id);
             } else {
                 return Err(crate::error::AppError::NotFound(
@@ -480,8 +479,7 @@ pub async fn test_channel(
             )
             .bind(mid)
             .fetch_optional(&state.db.pool)
-            .await
-            .unwrap_or(None);
+            .await?;
             model_id.unwrap_or_else(|| mid.clone())
         } else {
             "gpt-3.5-turbo".to_string()
@@ -491,7 +489,7 @@ pub async fn test_channel(
     // ── 获取该测试模型关联的计费规则（复用 relay 模块已有的模型查找逻辑） ──
     let db_model =
         crate::relay::proxy::find_active_model_exact(&state, &test_model, None, Some(&channel))
-            .await;
+            .await?;
 
     // 计算映射后的上游模型 ID（渠道测试无分辨率上下文）
     let (resolved_model, _) =
@@ -560,8 +558,9 @@ pub async fn test_channel(
             &entry_path,
             Some(&channel),
             db_model.as_ref(),
+            false,
         )
-        .await;
+        .await?;
     }
 
     let mut fwd = resolved.unwrap_or_else(|| {
