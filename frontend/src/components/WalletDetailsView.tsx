@@ -82,7 +82,7 @@ const WalletDetailsView: React.FC<WalletDetailsViewProps> = ({
       ? request.get(`/team-marketing/referral/${user.id}/consumption-stats`, { signal, params: { start_date, end_date } })
       : request.get('/logs', {
           signal, headers: { 'X-Stats-Meta': '1' },
-          params: { user_id: user.id, start_date, end_date, per_page: 1 },
+          params: { user_id: user.id, start_date, end_date, per_page: 1, wallet_summary: 1 },
         });
     query.then((res: any) => {
       if (signal.aborted || res?._stats_meta?.state === 'unavailable') return;

@@ -1,6 +1,15 @@
 --- a/backend/src/main.rs
 +++ b/backend/src/main.rs
-@@ -59,66 +59,38 @@
+@@ -31,6 +31,8 @@
+
+ pub struct AppState {
+     pub db: Database,
++    pub light_reports: sqlx::PgPool,
++    pub heavy_reports: sqlx::PgPool,
+     pub config: AppConfig,
+     pub http_client: reqwest::Client,
+     pub rate_limiter: middleware::rate_limit::GlobalRateLimiter,
+@@ -59,68 +61,46 @@
      pub user_limits: relay::user_limits::UserLimitsCache,
  }
 
@@ -69,7 +78,7 @@
 -    );
 -    let billing_ingress = billing_pipeline.ingress();
 -
-+    anyhow::ensure!(config_data.host == "127.0.0.1" && config_data.port == 39623);
++    anyhow::ensure!(config_data.host == "127.0.0.1" && config_data.port == 39624);
 +    anyhow::ensure!(std::env::var("JWT_SECRET").ok().as_deref() == Some(config_data.jwt_secret.as_str()));
 +    anyhow::ensure!(std::env::var("DATABASE_URL").ok().as_deref() == Some(config_data.database_url.as_str()));
 +    anyhow::ensure!(std::env::var("CORS_ORIGINS").unwrap_or_default().trim().is_empty());
@@ -79,27 +88,34 @@
 +        url.push_str("sslmode=disable");
 +    }
 +    let opts:sqlx::postgres::PgConnectOptions = url.parse()?;
-+    let pool = sqlx::postgres::PgPoolOptions::new()
-+        .max_connections(3).min_connections(0)
++    // Reserve independent capacity: two reader connections for auth/list,
++    // two per statistics class. At most 18 guard connections over three nodes.
++    let connect = |name: &'static str| sqlx::postgres::PgPoolOptions::new()
++        .max_connections(2).min_connections(0)
++        .idle_timeout(std::time::Duration::from_secs(30))
 +        .acquire_timeout(std::time::Duration::from_secs(2))
 +        .after_connect(|conn,_| Box::pin(async move {
 +            for statement in ["SET default_transaction_read_only=on", "SET TIME ZONE 'UTC'", "SET statement_timeout='2500ms'", "SET lock_timeout='300ms'", "SET idle_in_transaction_session_timeout='4s'", "SET max_parallel_workers_per_gather=0", "SET jit=off"] {
 +                sqlx::query(statement).execute(&mut *conn).await?;
 +            }
 +            Ok(())
-+        })).connect_with(opts.application_name("tb-stats-guard-v3")).await?;
++        })).connect_lazy_with(opts.clone().application_name(name));
++    let pool = connect("tb-stats-guard-v4");
 +    let ro: String=sqlx::query_scalar("SHOW transaction_read_only").fetch_one(&pool).await?;
 +    anyhow::ensure!(ro=="on");
 +    let database = Database { pool };
 +    let billing_ingress = relay::billing_pipeline::BillingIngress::disabled();
      let state = Arc::new(AppState {
          db: database,
++        light_reports: connect("tb-stats-light-v4"),
++        heavy_reports: connect("tb-stats-heavy-v4"),
          config: config_data.clone(),
-@@ -140,246 +112,10 @@
-         quota_memory: relay::quota_memory::MemoryQuotaGuard::new(),
+         http_client: services::http_client::build_outbound_client(),
+         rate_limiter: middleware::rate_limit::GlobalRateLimiter::new(),
+@@ -141,245 +121,9 @@
          billing_ingress,
          user_limits: relay::user_limits::UserLimitsCache::new(),
--    });
+     });
 -
 -    let mut bg_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 -
@@ -178,7 +194,7 @@
 -                }
 -            }
 -        })
-     });
+-    });
 -
 -    // 7. 创作中心画布中断节点自动恢复（每 5 分钟；两版画布同 tick）
 -    #[cfg(feature = "commercial_plugins")]
@@ -345,25 +361,67 @@
      Ok(())
  }
 
+--- a/backend/src/models/log.rs
++++ b/backend/src/models/log.rs
+@@ -155,6 +155,7 @@
+
+ #[derive(Debug, Deserialize, Clone)]
+ pub struct LogQuery {
++    pub wallet_summary: Option<u8>,
+     pub page: Option<i64>,
+     pub per_page: Option<i64>,
+     pub user_id: Option<String>,
 --- /dev/null
 +++ b/backend/src/report_guard.rs
-@@ -0,0 +1,106 @@
-+use crate::{db::Database, error::AppError, rollup::{Snapshot, Window}};
+@@ -0,0 +1,145 @@
++use crate::{error::AppError, rollup::{Snapshot, Window}};
 +use axum::http::HeaderMap;
 +use serde_json::{json, Value};
 +use sha2::{Digest, Sha256};
 +use sqlx::{Postgres, Transaction};
 +use std::{collections::HashMap, future::Future, sync::{Arc, LazyLock, Mutex}, time::{Duration, Instant}};
++use std::sync::atomic::{AtomicUsize, Ordering};
 +use tokio::sync::{OnceCell, Semaphore};
 +
 +pub enum Report {
 +    Raw(Value),
++    Wallet(Value),
 +    Rollup(Snapshot),
 +}
 +type Entry = Arc<OnceCell<Sample>>;
 +struct Sample { data: Option<Report>, as_of: String, at: Instant }
 +static CACHE: LazyLock<Mutex<HashMap<[u8; 32], Entry>>> = LazyLock::new(Default::default);
-+static LOCAL: Semaphore = Semaphore::const_new(1);
++// V3 takes the first heavy key. Reuse it during a rolling release so that
++// old and new processes together cannot exceed the cluster limit.
++#[derive(Clone, Copy)]
++pub enum Lane { Light, Heavy }
++
++static LIGHT: Semaphore = Semaphore::const_new(2);
++static HEAVY: Semaphore = Semaphore::const_new(2);
++static NEXT: AtomicUsize = AtomicUsize::new(0);
++
++impl Lane {
++    fn resources(self, state: &crate::AppState) -> (&sqlx::PgPool, &'static Semaphore, i32) {
++        match self {
++            Self::Heavy => (&state.heavy_reports, &HEAVY, 20261221),
++            Self::Light => (&state.light_reports, &LIGHT, 20261224),
++        }
++    }
++}
++
++async fn try_slot(tx: &mut Tx, first: i32) -> Result<bool, sqlx::Error> {
++    let start = NEXT.fetch_add(1, Ordering::Relaxed) % 3;
++    // Separate scalar queries stop at the first success. A set-returning SELECT
++    // could acquire multiple advisory locks even when its output is limited.
++    for offset in 0..3 {
++        let slot = first + ((start + offset) % 3) as i32;
++        if sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_xact_lock(1413632850, $1::int)")
++            .bind(slot).fetch_one(&mut **tx).await? {
++            return Ok(true);
++        }
++    }
++    Ok(false)
++}
 +const MAX_ROLLUPS: usize = 16; // bounded separately from small JSON reports
 +
 +pub fn wants_meta(h: &HeaderMap) -> bool {
@@ -412,7 +470,7 @@
 +    Some(cache.entry(key).or_default().clone())
 +}
 +
-+pub async fn run<F, Fut>(db: &Database, key: [u8; 32], bucket: Option<(Window, usize)>, fetch: F)
++pub async fn run<F, Fut>(state: &crate::AppState, lane: Lane, key: [u8; 32], bucket: Option<(Window, usize)>, fetch: F)
 +    -> (Option<Value>, Value)
 +where F: FnOnce(Tx) -> Fut, Fut: Future<Output=Result<(Tx, Report), sqlx::Error>> {
 +    let unavailable = json!({"state":"unavailable","as_of":null,"exact_total":false});
@@ -423,11 +481,17 @@
 +        let started = Instant::now();
 +        let as_of = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
 +        let work = async {
-+            let Ok(_permit) = LOCAL.try_acquire() else { return Ok(None) };
-+            let mut tx = db.pool.begin().await?;
-+            let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(1413632850, 20261221)")
-+                .fetch_one(&mut *tx).await?;
-+            if !acquired { tx.rollback().await?; return Ok(None); }
++            let (pool, permits, first) = lane.resources(state);
++            let Ok(_permit) = permits.try_acquire() else {
++                tracing::info!(first, "report local slots busy");
++                return Ok(None);
++            };
++            let mut tx = pool.begin().await?;
++            if !try_slot(&mut tx, first).await? {
++                tracing::info!(first, "report cluster slots busy");
++                tx.rollback().await?;
++                return Ok(None);
++            }
 +            // The guard pool keeps the 2.5 s limit for lists/auth and 300 ms lock timeout.
 +            sqlx::query("SET LOCAL statement_timeout='60s'").execute(&mut *tx).await?;
 +            let (tx, v) = fetch(tx).await?;
@@ -446,6 +510,7 @@
 +        Sample { data, at, as_of }
 +    }).await;
 +    let (result, source) = match (&sample.data, bucket) {
++        (Some(Report::Wallet(v)), None) => (v.clone(), "wallet_day"),
 +        (Some(Report::Raw(v)), None) => (v.clone(), "direct"),
 +        (Some(Report::Rollup(s)), Some((w, cat))) if s.window.covers(w) => s.sum(w, cat),
 +        _ => return (None, unavailable),
@@ -682,7 +747,64 @@
  }
 
  async fn fetch_logs_list_rows(
-@@ -438,11 +426,12 @@
+@@ -435,19 +423,86 @@
+     Ok(false)
+ }
+
++// Accept only full archive days. Use the list's already-normalized bounds
++// (exclusive end) and the archive timezone, not the browser's calendar labels.
++fn wallet_dates(bounds: &[String], zone: chrono_tz::Tz)
++    -> Option<(chrono::NaiveDate, chrono::NaiveDate)>
++{
++    let midnight = |s: &str| {
++        let local = chrono::DateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.3f%:z")
++            .ok()?.with_timezone(&zone);
++        (local.time() == chrono::NaiveTime::MIN).then_some(local.date_naive())
++    };
++    let start = midnight(bounds.get(1)?)?;
++    let end = midnight(bounds.get(2)?)?;
++    (start < end && end <= chrono::Utc::now().with_timezone(&zone).date_naive())
++        .then_some((start, end))
++}
++
++async fn wallet_days(state: &AppState, claims: &auth::Claims, user: &str,
++    days: (chrono::NaiveDate, chrono::NaiveDate), headers: &axum::http::HeaderMap)
++    -> AppResult<Response>
++{
++    use crate::report_guard::{self, Lane, Report};
++    let (start, end) = days;
++    let key = report_guard::key(("wallet-day-v4", &claims.sub, &claims.role, user, start, end))?;
++    let (summary, meta) = report_guard::run(state, Lane::Light, key, None, |mut tx| async move {
++        // One snapshot: guard against a missing site-wide archive day. No rows
++        // for an individual user on an archived day is a legitimate zero.
++        let (covered, cost, gift) = sqlx::query_as::<_, (i64, f64, f64)>(
++            "SELECT COUNT(DISTINCT stat_date),
++                    COALESCE(SUM(total_cost) FILTER (WHERE user_id=$1), 0.0),
++                    COALESCE(SUM(total_pre_deduct_gift) FILTER (WHERE user_id=$1), 0.0)
++             FROM usage_daily_stats WHERE stat_date >= $2 AND stat_date < $3"
++        ).bind(user).bind(start).bind(end).fetch_one(&mut *tx).await?;
++        if covered != (end - start).num_days() {
++            tracing::warn!(%start, %end, covered, "wallet archive incomplete");
++            return Err(sqlx::Error::RowNotFound);
++        }
++        Ok((tx, Report::Wallet(serde_json::json!({
++            "data": [], "total_cost": cost, "total_gift_cost": gift, "total_system_cost": cost - gift
++        }))))
++    }).await;
++    let rich = report_guard::wants_meta(headers);
++    let mut result = match summary {
++        Some(data) => data,
++        None if rich => serde_json::json!({
++            "data": [], "total_cost": null, "total_gift_cost": null, "total_system_cost": null
++        }),
++        None => return Err(report_guard::busy()),
++    };
++    let when = meta["as_of"].as_str().unwrap_or("unavailable").to_owned();
++    if rich { result["_stats_meta"] = meta; }
++    Ok(([("x-stats-as-of", when.as_str()), ("cache-control", "private, no-store")],
++        Json(result)).into_response())
++}
++
  pub async fn list_logs(
      State(state): State<Arc<AppState>>,
      Extension(claims): Extension<auth::Claims>,
@@ -698,7 +820,24 @@
 
      let mut q = query.clone();
      let allowed_target_user = resolve_log_query_scope(&state.db, &claims, &mut q).await?;
-@@ -455,76 +444,57 @@
+
+     let (where_clause, binds) = build_log_where(&claims, &q, allowed_target_user);
++
++    if q.wallet_summary == Some(1) && claims.role == "admin" && allowed_target_user
++        && q.per_page == Some(1) && page == 1 && q.token_id.is_none()
++        && binds.len() == 3 && binds[0] != "NOT_FOUND_USER"
++        && where_clause == " WHERE 1=1 AND l.user_id = ? AND l.created_at >= ?::timestamptz AND l.created_at < ?::timestamptz"
++    {
++        let zone = crate::relay::relay_settings::get_cached_site_timezone(&state.db).await;
++        let tz = zone.parse().unwrap_or(chrono_tz::Asia::Shanghai);
++        if let Some(days) = wallet_dates(&binds, tz) {
++            return wallet_days(&state, &claims, &binds[0], days, &headers).await;
++        }
++    }
+
+     // 无 start_date 时汇总默认近 30 天，避免全历史扫描
+     let stats_owned = if query.start_date.is_none() {
+@@ -455,76 +510,57 @@
      } else {
          None
      };
@@ -750,7 +889,23 @@
 -                fail_count,
 -                total_gift_cost,
 -            )
--        } else {
++    let sql=state.db.format_query(&deferred_join_page_sql(LOGS_LIST_SELECT,LOGS_LIST_JOINS,&where_clause,per_page+1,offset));
++    let mut logs = fetch_logs_list_rows(&state.db, &sql, &binds).await.map_err(|err| {
++        tracing::warn!(sqlstate = ?err.as_database_error().and_then(|e| e.code()), "log list query failed");
++        AppError::ServiceUnavailable("日志列表暂时无法加载，请稍后重试。".into())
++    })?;
++    let lower_bound=offset.saturating_add(logs.len() as i64);
++    logs.truncate(per_page as usize);
++    let mut allow_details=true;
++    if claims.role!="admin" {
++        allow_details=user_allow_view_log_details(&state.db,&claims.sub).await?;
++        for log in &mut logs {redact_request_log_for_user(log);}
++    }
++    let (stats, mut meta) = crate::report_guard::run(&state, crate::report_guard::Lane::Heavy, key, bucket, |tx| async {
++        if let Some((w, _)) = bucket {
++            let (tx, snapshot) = crate::rollup::Snapshot::load(tx, w, &bounds).await?;
++            Ok((tx, crate::report_guard::Report::Rollup(snapshot)))
+         } else {
 -            let (total_res, logs_res, stats) = tokio::join!(
 -                fetch_logs_count(&state.db, &where_clause, &binds),
 -                fetch_logs_list_rows(&db, &data_sql, &binds_data),
@@ -772,19 +927,10 @@
 -        allow_details = user_allow_view_log_details(&state.db, &claims.sub).await?;
 -        for log in &mut logs {
 -            redact_request_log_for_user(log);
--        }
-+    let sql=state.db.format_query(&deferred_join_page_sql(LOGS_LIST_SELECT,LOGS_LIST_JOINS,&where_clause,per_page+1,offset));
-+    let mut logs = fetch_logs_list_rows(&state.db, &sql, &binds).await.map_err(|err| {
-+        tracing::warn!(sqlstate = ?err.as_database_error().and_then(|e| e.code()), "log list query failed");
-+        AppError::ServiceUnavailable("日志列表暂时无法加载，请稍后重试。".into())
-+    })?;
-+    let lower_bound=offset.saturating_add(logs.len() as i64);
-+    logs.truncate(per_page as usize);
-+    let mut allow_details=true;
-+    if claims.role!="admin" {
-+        allow_details=user_allow_view_log_details(&state.db,&claims.sub).await?;
-+        for log in &mut logs {redact_request_log_for_user(log);}
-     }
++            let (tx, data) = guarded_stats(&state.db, tx, &where_clause, &binds, stats_owned.as_ref()).await?;
++            Ok((tx, crate::report_guard::Report::Raw(data)))
+         }
+-    }
 -
 -    let total_system_cost = total_cost - total_gift_cost;
 -
@@ -798,14 +944,6 @@
 -        total_system_cost: Some(total_system_cost),
 -        total_gift_cost: Some(total_gift_cost),
 -    }))
-+    let (stats, mut meta) = crate::report_guard::run(&state.db, key, bucket, |tx| async {
-+        if let Some((w, _)) = bucket {
-+            let (tx, snapshot) = crate::rollup::Snapshot::load(tx, w, &bounds).await?;
-+            Ok((tx, crate::report_guard::Report::Rollup(snapshot)))
-+        } else {
-+            let (tx, data) = guarded_stats(&state.db, tx, &where_clause, &binds, stats_owned.as_ref()).await?;
-+            Ok((tx, crate::report_guard::Report::Raw(data)))
-+        }
 +    }).await;
 +    let rich=crate::report_guard::wants_meta(&headers);
 +    let mut result=if let Some(data)=stats {
@@ -826,27 +964,30 @@
  /// 按需拉取单条日志的请求/响应大字段（列表接口已剥离）
 --- a/backend/src/api/users.rs
 +++ b/backend/src/api/users.rs
-@@ -1101,16 +1101,12 @@
+@@ -1101,19 +1101,11 @@
  /// 历史天走 usage_daily_stats，今日及碎片段走 logs，与财务/明细口径一致。
  pub async fn query_consumption_stats_batch(
      state: &AppState,
 +    mut tx:crate::report_guard::Tx,
-+    tz:chrono_tz::Tz,
++    slices: crate::api::date_helper::QueryTimeSlice,
      user_ids: &[String],
-     start_date: Option<&str>,
-     end_date: Option<&str>,
+-    start_date: Option<&str>,
+-    end_date: Option<&str>,
 -) -> AppResult<HashMap<String, ConsumptionStatsBatchItem>> {
 -    if user_ids.is_empty() {
 -        return Ok(HashMap::new());
 -    }
--
++) -> Result<(crate::report_guard::Tx,serde_json::Value),sqlx::Error> {
+
 -    let site_tz = crate::relay::relay_settings::get_cached_site_timezone(&state.db).await;
 -    let tz: chrono_tz::Tz = site_tz.parse().unwrap_or(chrono_tz::Asia::Shanghai);
-+) -> Result<(crate::report_guard::Tx,serde_json::Value),sqlx::Error> {
-     let slices =
-         crate::api::date_helper::calculate_query_slices(start_date, end_date, tz);
-
-@@ -1147,7 +1143,7 @@
+-    let slices =
+-        crate::api::date_helper::calculate_query_slices(start_date, end_date, tz);
+-
+     let placeholders = user_ids
+         .iter()
+         .map(|_| "?")
+@@ -1147,7 +1139,7 @@
          query = query
              .bind(slices.hist_start_date)
              .bind(slices.hist_end_date);
@@ -855,7 +996,7 @@
          for row in rows {
              merge_row(&mut result, row);
          }
-@@ -1170,26 +1166,41 @@
+@@ -1170,26 +1162,48 @@
              query = query.bind(id);
          }
          query = query.bind(&r_slice.start).bind(&r_slice.end);
@@ -898,9 +1039,16 @@
 +    let zone=crate::relay::relay_settings::get_cached_site_timezone(&state.db).await;
 +    let tz=zone.parse().unwrap_or(chrono_tz::Asia::Shanghai);
 +    let key=crate::report_guard::key(("batch",&claims.sub,&claims.role,&req.user_ids,&req.start_date,&req.end_date,zone.as_ref(),chrono::Utc::now().with_timezone(&tz).date_naive()))?;
-+    let (data,meta)=crate::report_guard::run(&state.db, key, None, |tx| async {
-+        let (tx, data) = query_consumption_stats_batch(&state, tx, tz, &req.user_ids,
-+            req.start_date.as_deref(), req.end_date.as_deref()).await?;
++    // Classify the same slices that are executed, including across midnight.
++    let slices = crate::api::date_helper::calculate_query_slices(
++        req.start_date.as_deref(), req.end_date.as_deref(), tz);
++    let lane = if slices.has_history_days && slices.realtime_slices().is_empty() {
++        crate::report_guard::Lane::Light
++    } else {
++        crate::report_guard::Lane::Heavy
++    };
++    let (data,meta)=crate::report_guard::run(&state, lane, key, None, |tx| async {
++        let (tx, data) = query_consumption_stats_batch(&state, tx, slices, &req.user_ids).await?;
 +        Ok((tx, crate::report_guard::Report::Raw(data)))
 +    }).await;
 +    let rich=crate::report_guard::wants_meta(&headers);

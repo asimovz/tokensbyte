@@ -61,10 +61,13 @@ VALUES ('聊天','2026-12-19 23:59:59.999999+08',0.120037,0.120037,200,'log-day-
        ('视频','2026-12-20 01:00:00.000001+08',0,0,400,'log-hour-after'),
        ('聊天','2026-12-22 00:00:00+08',0.000019,0,200,'log-day-after');
 CREATE INDEX idx_logs_time_lab ON logs (created_at DESC, id DESC);
+-- A single user's day spans multiple production-style dimension rows.
+-- The wallet query must sum all of them, not take one row per day.
 CREATE TABLE usage_daily_stats AS
  SELECT user_id,(created_at AT TIME ZONE 'Asia/Shanghai')::date AS stat_date,
+ model,token_id,channel_id,COALESCE(action_type,'') AS action_type,count(*) AS total_requests,
  sum(cost) AS total_cost, sum(pre_deduct_gift) AS total_pre_deduct_gift
- FROM logs GROUP BY 1,2;
+ FROM logs GROUP BY 1,2,3,4,5,6;
 CREATE ROLE lab_guard LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE;
 ALTER ROLE lab_guard SET default_transaction_read_only=on;
 GRANT USAGE ON SCHEMA public TO lab_guard;

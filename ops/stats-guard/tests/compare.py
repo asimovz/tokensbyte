@@ -1,12 +1,13 @@
 """Only for the isolated, loopback-only fixture; never use real authentication keys."""
 import os
 import base64, hashlib, hmac, json, math, sys, time, urllib.parse, urllib.request, urllib.error
+from datetime import datetime, timedelta, timezone
 
 assert __debug__, "run without -O"
 lab_key = os.environ['TB_SYNTHETIC_TEST_KEY'].encode()
 assert lab_key.startswith((b"synthetic-test-only-", b"local-lab-")) and len(lab_key) >= 32
 port = int(sys.argv[1])
-assert port in {39622,39623}
+assert port in {39622,39623,39624}
 old = 39622
 user = "lab-a"
 admin = "lab-admin"
@@ -66,6 +67,87 @@ def logs(params,who=admin,meta=True):
             assert not any(row.get(k) for k in ['channel_id','channel_name','channel_group_aid','billing_pid','yid','forward_eid','user_admin_remark'])
     return data
 
+def wallet_checks():
+    # v2 reads the raw logs. Compare against that path without the new flag.
+    target = dict(day, user_id=user, per_page=1)
+    wallet = dict(target, wallet_summary=1)
+    costs = {'total_cost', 'total_system_cost', 'total_gift_cost'}
+
+    def verify(params, source='direct', who=admin):
+        status, data = request(who=who, params=params)
+        assert status == 200, (who, params, status, str(data)[:160])
+        info = data.pop('_stats_meta')
+        assert info.get('source') == source and info['state'] in {'fresh', 'cached'}, (who, params, info)
+        raw = {k:v for k,v in params.items() if k != 'wallet_summary'}
+        if source == 'direct':
+            equivalent(data, who=who, params=raw)
+        else:
+            assert set(data) == costs | {'data'} and data['data'] == [], (params, data.keys())
+            expected = check(old, who=who, params=raw)
+            for field in costs:
+                assert math.isclose(data[field], expected[field], rel_tol=1e-11, abs_tol=1e-9), (
+                    params, field, data[field], expected[field])
+        return data
+
+    # A previously cached log list must never replace a wallet summary or vice versa.
+    original = verify(target)
+    assert original['total'] == 3705 and len(original['data']) == 1
+    result = verify(wallet, 'wallet_day')
+    assert math.isclose(result['total_cost'], 56.932266875, abs_tol=1e-10)
+    assert math.isclose(result['total_gift_cost'], 4.9453165, abs_tol=1e-10)
+    assert verify(target) == original
+    assert verify(dict(wallet, wallet_summary=0)) == original
+    # No account selected: preserve the ordinary log page and its day rollup.
+    global_query = dict(day, per_page=1, wallet_summary=1)
+    status, page = request(params=global_query)
+    assert status == 200 and page.pop('_stats_meta')['source'] == 'day'
+    equivalent(page, params=global_query)
+    assert page['total'] == 8642 and len(page['data']) == 1
+    for identifier in ['unknown', 'NOT_FOUND_USER', 'nonexistent']:
+        verify(dict(wallet, user_id=identifier))
+    # WalletDetailsView sends UTC ISO strings for inclusive UTC+8 calendar days.
+    iso = dict(wallet, start_date='2026-12-19T16:00:00.000Z', end_date='2026-12-20T15:59:59.999Z')
+    for identifier in ['1001', 'first']:
+        assert verify(dict(iso, user_id=identifier), 'wallet_day') == result
+    other = verify(dict(wallet, user_id='lab-b'), 'wallet_day')
+    assert other != result
+    verify(dict(wallet, start_date='2026-12-18', end_date='2026-12-20'), 'wallet_day')
+    assert verify(wallet, 'wallet_day') == result
+    print('wallet-only response, per-account totals, calendar bounds, cache separation: PASS')
+
+    for who in [None, 'lab-off', 'nonexistent']:
+        assert request(who=who, params=wallet)[0] == 401
+    for requested, visible in [(user,user), ('1002','lab-b'), ('1003',user)]:
+        page = verify(dict(wallet, user_id=requested), who=user)
+        assert len(page['data']) == 1 and page['data'][0]['user_id'] == visible
+    print('wallet authentication, self, authorized referral, unauthorized target: PASS')
+
+    today = datetime.now(timezone(timedelta(hours=8))).date()
+    for offset in (0, 1):
+        date = (today + timedelta(days=offset)).isoformat()
+        verify(dict(wallet, start_date=date, end_date=date))
+    # A missing archive day is not a zero balance, partial total or list fallback.
+    gap = dict(wallet, start_date='2026-12-09', end_date='2026-12-20')
+    status, unavailable = request(params=gap)
+    assert status == 200 and unavailable['_stats_meta']['state'] == 'unavailable', (status, unavailable)
+    assert unavailable['data'] == [] and all(unavailable[k] is None for k in costs)
+    assert verify(wallet, 'wallet_day') == result
+    print('wallet archive gap: unavailable, null costs, no detail rows: PASS')
+    verify(dict(wallet, start_date='2026-12-20T00:00:00.001+08:00'))
+    verify(dict(wallet, end_date='2026-12-20T23:59:59.998+08:00'))
+    verify(dict(wallet, end_date='2026-12-21T00:00:00+08:00'))
+    verify(dict(wallet, start_date='2026-12-20T00:00:00Z', end_date='2026-12-20T23:59:59.999Z'))
+    for omit in [('start_date',), ('end_date',), ('start_date','end_date')]:
+        verify({k:v for k,v in wallet.items() if k not in omit})
+    for field, value in {
+        'action_type':'聊天', 'status':'success', 'status_code':0, 'error_only':1,
+        'model':'model_C', 'channel_id':2, 'channel_group_aid':'2102', 'token_kid':'2301', 'token_id':21,
+        'user_group':'private', 'uid':'1001', 'router_ep':'model-B',
+        'task_id':'tsk-88000', 'log_id':'log-hour-before', 'search_keyword':'2101',
+    }.items():
+        verify(dict(wallet, **{field:value}))
+    print('wallet direct fallback: today/future, missing/partial bounds, extra filters: PASS')
+
 def run():
     for who in [None,'lab-off','nonexistent']:
         assert request(who=who,params=day)[0]==401
@@ -111,7 +193,7 @@ def run():
 
 if __name__=='__main__':
     run()
-    if port == 39623:
+    if port in {39623,39624}:
         def measure(params,source=None,who=admin):
             begin=time.perf_counter()
             status,data=request(params=params,who=who)
@@ -134,3 +216,5 @@ if __name__=='__main__':
         measure(dict(day,status_code=500),'direct')
         measure(day,'direct',user)
         print('mixed-window, day, hour, scope checks: PASS')
+    if port == 39624:
+        wallet_checks()
