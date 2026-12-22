@@ -1,10 +1,11 @@
 --- a/backend/src/main.rs
 +++ b/backend/src/main.rs
-@@ -59,66 +59,37 @@
+@@ -59,66 +59,38 @@
      pub user_limits: relay::user_limits::UserLimitsCache,
  }
 
 +mod report_guard;
++mod rollup;
 +
 +// Dedicated build. No HTTP relay, cron, billing worker, recovery, or migration.
  #[tokio::main]
@@ -68,7 +69,7 @@
 -    );
 -    let billing_ingress = billing_pipeline.ingress();
 -
-+    anyhow::ensure!(config_data.host == "127.0.0.1" && matches!(config_data.port, 39621 | 39622));
++    anyhow::ensure!(config_data.host == "127.0.0.1" && config_data.port == 39623);
 +    anyhow::ensure!(std::env::var("JWT_SECRET").ok().as_deref() == Some(config_data.jwt_secret.as_str()));
 +    anyhow::ensure!(std::env::var("DATABASE_URL").ok().as_deref() == Some(config_data.database_url.as_str()));
 +    anyhow::ensure!(std::env::var("CORS_ORIGINS").unwrap_or_default().trim().is_empty());
@@ -86,7 +87,7 @@
 +                sqlx::query(statement).execute(&mut *conn).await?;
 +            }
 +            Ok(())
-+        })).connect_with(opts.application_name("tb-stats-guard-v1")).await?;
++        })).connect_with(opts.application_name("tb-stats-guard-v3")).await?;
 +    let ro: String=sqlx::query_scalar("SHOW transaction_read_only").fetch_one(&pool).await?;
 +    anyhow::ensure!(ro=="on");
 +    let database = Database { pool };
@@ -94,10 +95,11 @@
      let state = Arc::new(AppState {
          db: database,
          config: config_data.clone(),
-@@ -141,245 +112,9 @@
+@@ -140,246 +112,10 @@
+         quota_memory: relay::quota_memory::MemoryQuotaGuard::new(),
          billing_ingress,
          user_limits: relay::user_limits::UserLimitsCache::new(),
-     });
+-    });
 -
 -    let mut bg_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 -
@@ -176,7 +178,7 @@
 -                }
 -            }
 -        })
--    });
+     });
 -
 -    // 7. 创作中心画布中断节点自动恢复（每 5 分钟；两版画布同 tick）
 -    #[cfg(feature = "commercial_plugins")]
@@ -345,66 +347,252 @@
 
 --- /dev/null
 +++ b/backend/src/report_guard.rs
-@@ -0,0 +1,61 @@
-+use std::{collections::HashMap, sync::{Arc,LazyLock,Mutex}, time::{Instant,Duration},future::Future};
-+use tokio::sync::{OnceCell,Semaphore};
-+use sqlx::{Postgres,Transaction};
+@@ -0,0 +1,106 @@
++use crate::{db::Database, error::AppError, rollup::{Snapshot, Window}};
 +use axum::http::HeaderMap;
-+use crate::{db::Database,error::AppError};
-+use serde_json::{json,Value};
-+use sha2::{Digest,Sha256};
++use serde_json::{json, Value};
++use sha2::{Digest, Sha256};
++use sqlx::{Postgres, Transaction};
++use std::{collections::HashMap, future::Future, sync::{Arc, LazyLock, Mutex}, time::{Duration, Instant}};
++use tokio::sync::{OnceCell, Semaphore};
 +
-+type Entry = Arc<OnceCell<Sample>>;
-+struct Sample { data:Option<Value>, as_of:String, at:Instant }
-+static CACHE: LazyLock<Mutex<HashMap<[u8;32],Entry>>> = LazyLock::new(Default::default);
-+static LOCAL:Semaphore=Semaphore::const_new(1);
-+pub fn wants_meta(h:&HeaderMap)->bool{
-+    h.get("x-stats-meta").and_then(|v|v.to_str().ok())==Some("1")
++pub enum Report {
++    Raw(Value),
++    Rollup(Snapshot),
 +}
-+pub fn busy()->AppError{
++type Entry = Arc<OnceCell<Sample>>;
++struct Sample { data: Option<Report>, as_of: String, at: Instant }
++static CACHE: LazyLock<Mutex<HashMap<[u8; 32], Entry>>> = LazyLock::new(Default::default);
++static LOCAL: Semaphore = Semaphore::const_new(1);
++const MAX_ROLLUPS: usize = 16; // bounded separately from small JSON reports
++
++pub fn wants_meta(h: &HeaderMap) -> bool {
++    h.get("x-stats-meta").and_then(|v| v.to_str().ok()) == Some("1")
++}
++
++pub fn busy() -> AppError {
 +    AppError::TooManyRequests("统计暂不可用，请缩小日期范围或稍后重试".to_owned())
 +}
-+pub fn key(input:impl serde::Serialize)->Result<[u8;32], AppError>{
++
++pub fn key(input: impl serde::Serialize) -> Result<[u8; 32], AppError> {
 +    Ok(Sha256::digest(serde_json::to_vec(&input)?).into())
 +}
-+pub type Tx=Transaction<'static,Postgres>;
-+pub async fn run<F,Fut>(db:&Database,key:[u8;32],fetch:F)->(Option<Value>,Value)
-+where F: FnOnce(Tx)->Fut, Fut:Future<Output=Result<(Tx,Value),sqlx::Error>> {
-+    let unavailable=json!({"state":"unavailable","as_of":null,"exact_total":false});
-+    let cell={
-+        let mut cache=CACHE.lock().unwrap_or_else(|e|e.into_inner());
-+        cache.retain(|_,c| c.get().map_or(Arc::strong_count(c)>1, |s| s.at.elapsed()<Duration::from_secs(if s.data.is_some(){45}else{4})));
-+        if cache.len()>=256 && !cache.contains_key(&key) {
-+            if let Some(k)=cache.iter().filter_map(|(k,c)|c.get().map(|s|(*k,s.at))).min_by_key(|x|x.1).map(|x|x.0) {
-+                cache.remove(&k);
-+            } else {return (None,unavailable)}
++
++pub type Tx = Transaction<'static, Postgres>;
++
++fn entry(key: [u8; 32], window: Option<Window>) -> Option<Entry> {
++    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
++    cache.retain(|_, c| c.get().map_or_else(|| Arc::strong_count(c) > 1, |s| {
++        s.at.elapsed() < Duration::from_secs(if s.data.is_some() { 45 } else { 4 })
++    }));
++    if let Some(w) = window {
++        // Reuse only ONE complete snapshot, never merge different as-of times.
++        let mut count = 0;
++        let mut oldest = None;
++        let mut hit = None;
++        for (k, c) in cache.iter() {
++            let Some(s) = c.get() else { continue };
++            let Some(Report::Rollup(ref snapshot)) = s.data else { continue };
++            count += 1;
++            if snapshot.window.covers(w) && hit.as_ref().is_none_or(|(at, _)| *at < s.at) {
++                hit = Some((s.at, c.clone()));
++            }
++            if oldest.is_none_or(|(_, at)| at > s.at) { oldest = Some((*k, s.at)); }
 +        }
-+        cache.entry(key).or_default().clone()
-+    };
-+    let mut leader=false;
-+    let sample=cell.get_or_init(||async {
-+        leader=true;
-+        let as_of=chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true);
-+        let work=async {
-+            let Ok(_permit)=LOCAL.try_acquire() else {return Ok(None)};
-+            let mut tx=db.pool.begin().await?;
-+            // Transaction-only, nonblocking cluster gate shared by both reports.
-+            let acquired:bool=sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(1413632850, 20261221)").fetch_one(&mut *tx).await?;
-+            if !acquired {tx.rollback().await?;return Ok(None);}
-+            let (tx,v)=fetch(tx).await?;
++        if let Some((_, c)) = hit { return Some(c); }
++        if count >= MAX_ROLLUPS {
++            if let Some((k, _)) = oldest { cache.remove(&k); }
++        }
++    }
++    if cache.len() >= 256 && !cache.contains_key(&key) {
++        let oldest = cache.iter().filter_map(|(k,c)| c.get().map(|s| (*k,s.at)))
++            .min_by_key(|x| x.1)?;
++        cache.remove(&oldest.0);
++    }
++    Some(cache.entry(key).or_default().clone())
++}
++
++pub async fn run<F, Fut>(db: &Database, key: [u8; 32], bucket: Option<(Window, usize)>, fetch: F)
++    -> (Option<Value>, Value)
++where F: FnOnce(Tx) -> Fut, Fut: Future<Output=Result<(Tx, Report), sqlx::Error>> {
++    let unavailable = json!({"state":"unavailable","as_of":null,"exact_total":false});
++    let Some(cell) = entry(key, bucket.map(|(w, _)| w)) else { return (None, unavailable) };
++    let mut leader = false;
++    let sample = cell.get_or_init(|| async {
++        leader = true;
++        let started = Instant::now();
++        let as_of = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
++        let work = async {
++            let Ok(_permit) = LOCAL.try_acquire() else { return Ok(None) };
++            let mut tx = db.pool.begin().await?;
++            let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(1413632850, 20261221)")
++                .fetch_one(&mut *tx).await?;
++            if !acquired { tx.rollback().await?; return Ok(None); }
++            // The guard pool keeps the 2.5 s limit for lists/auth and 300 ms lock timeout.
++            sqlx::query("SET LOCAL statement_timeout='60s'").execute(&mut *tx).await?;
++            let (tx, v) = fetch(tx).await?;
 +            tx.commit().await?;
-+            Ok::<_,sqlx::Error>(Some(v))
++            Ok::<_, sqlx::Error>(Some(v))
 +        };
-+        let data=match tokio::time::timeout(Duration::from_secs(4),work).await {
-+            Ok(Ok(data))=>data,
-+            Ok(Err(e))=>{tracing::warn!("report unavailable sqlstate={:?}",e.as_database_error().and_then(|e|e.code()));None}
-+            Err(_)=>{tracing::warn!("report time budget reached");None}
++        let data = match tokio::time::timeout(Duration::from_secs(60), work).await {
++            Ok(Ok(data)) => data,
++            Ok(Err(e)) => {
++                tracing::warn!(sqlstate=?e.as_database_error().and_then(|e|e.code()), "report unavailable");
++                None
++            }
++            Err(_) => { tracing::warn!("report time budget reached"); None }
 +        };
-+        Sample{data,at:Instant::now(),as_of}
++        let at = if data.is_some() { started } else { Instant::now() };
++        Sample { data, at, as_of }
 +    }).await;
-+    match sample.data.as_ref(){
-+        Some(data)=>(Some(data.clone()),json!({"state":if leader{"fresh"}else{"cached"},"as_of":sample.as_of,"exact_total":true})),
-+        None=>(None,unavailable)
++    let (result, source) = match (&sample.data, bucket) {
++        (Some(Report::Raw(v)), None) => (v.clone(), "direct"),
++        (Some(Report::Rollup(s)), Some((w, cat))) if s.window.covers(w) => s.sum(w, cat),
++        _ => return (None, unavailable),
++    };
++    tracing::info!(source, cached = !leader, "report served");
++    (Some(result), json!({"state":if leader {"fresh"} else {"cached"},
++        "as_of":sample.as_of,"exact_total":true,"source":source}))
++}
+--- /dev/null
++++ b/backend/src/rollup.rs
+@@ -0,0 +1,138 @@
++//! Bounded per-principal rollups. One SELECT = one PostgreSQL MVCC snapshot.
++//! No trigger, mutable watermark, or mixing dirty hours with old totals.
++use crate::report_guard::Tx;
++use serde_json::{json, Value};
++use std::collections::BTreeMap;
++
++const HOUR: i64 = 3_600_000;
++const DAY: i64 = 24 * HOUR;
++const OFFSET: i64 = 8 * HOUR;
++
++#[derive(Clone, Copy)]
++pub struct Window {
++    pub scope: [u8; 32],
++    pub start: i64,
++    pub end: i64,
++}
++
++impl Window {
++    pub fn new(scope: [u8; 32], bounds: &[String]) -> Option<Self> {
++        // Use the same millisecond binds as the list, including its exclusive end.
++        let parse = |s: &str| chrono::DateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.3f%:z")
++            .ok().map(|t| t.timestamp_millis());
++        let start = parse(bounds.first()?)?;
++        let end = parse(bounds.get(1)?)?;
++        (start < end && end - start <= 32 * DAY).then_some(Self { scope, start, end })
++    }
++
++    pub fn covers(&self, w: Self) -> bool {
++        self.scope == w.scope && self.start <= w.start && w.end <= self.end
++            && (self.start == w.start || w.start % HOUR == 0)
++            && (self.end == w.end || w.end % HOUR == 0)
++    }
++}
++
++#[derive(Clone, Copy, Default)]
++struct Totals {
++    n: i64, cost: f64, success: i64, fail: i64, gift: f64,
++}
++
++impl Totals {
++    fn add(&mut self, b: Self) {
++        self.n += b.n;
++        self.cost += b.cost;
++        self.success += b.success;
++        self.fail += b.fail;
++        self.gift += b.gift;
++    }
++}
++
++// 0: other values incl. NULL (only included in "all"). Keep cardinality fixed
++// even when a provider stores previously unseen action types.
++type Buckets = BTreeMap<i64, [Totals; 7]>;
++pub struct Snapshot {
++    pub window: Window,
++    hours: Buckets,
++    days: Buckets,
++}
++
++pub fn category(action: Option<&str>) -> Option<usize> {
++    match action.unwrap_or("") {
++        "" => Some(0), "视觉模型" | "视觉" | "vision" => Some(1),
++        "聊天" => Some(2), "音频" => Some(3), "向量" => Some(4),
++        "排序" => Some(5), "其它" => Some(6), _ => None,
++    }
++}
++
++fn day(h: i64) -> i64 {
++    (h + OFFSET).div_euclid(DAY) * DAY - OFFSET
++}
++
++impl Snapshot {
++    pub async fn load(mut tx: Tx, window: Window, bounds: &[String])
++        -> Result<(Tx, Self), sqlx::Error>
++    {
++        // The two time binds come only from the verified admin, time-only WHERE.
++        let rows = sqlx::query_as::<_, (chrono::DateTime<chrono::Utc>, i32, i64, f64, i64, i64, f64)>(
++            "SELECT date_trunc('hour', created_at, 'UTC'),
++             CASE WHEN action_type IN ('图片','视频','视频增强','视觉模型','视觉') THEN 1
++                  WHEN action_type='聊天' THEN 2 WHEN action_type='音频' THEN 3
++                  WHEN action_type='向量' THEN 4 WHEN action_type='排序' THEN 5
++                  WHEN action_type='其它' THEN 6 ELSE 0 END,
++             COUNT(*), COALESCE(SUM(cost),0.0),
++             COUNT(*) FILTER (WHERE status_code>=200 AND status_code<400),
++             COUNT(*) FILTER (WHERE status_code>=400 OR status_code<200),
++             COALESCE(SUM(pre_deduct_gift),0.0)
++             FROM logs WHERE created_at >= $1::timestamptz AND created_at < $2::timestamptz
++             GROUP BY 1,2"
++        ).bind(&bounds[0]).bind(&bounds[1]).fetch_all(&mut *tx).await?;
++        let mut hours = Buckets::new();
++        for (time, cat, n, cost, success, fail, gift) in rows {
++            hours.entry(time.timestamp_millis()).or_default()[cat as usize] =
++                Totals { n, cost, success, fail, gift };
++        }
++        let mut days = Buckets::new();
++        for (&hour, row) in &hours {
++            let d = day(hour);
++            if d >= window.start && d + DAY <= window.end {
++                for (dst, src) in days.entry(d).or_default().iter_mut().zip(row) {
++                    dst.add(*src);
++                }
++            }
++        }
++        Ok((tx, Self { window, hours, days }))
++    }
++
++    pub fn sum(&self, w: Window, cat: usize) -> (Value, &'static str) {
++        debug_assert!(self.window.covers(w));
++        let mut total = Totals::default();
++        let mut cursor = w.start;
++        let mut used_day = false;
++        let mut used_hour = false;
++        while cursor < w.end {
++            let d = day(cursor);
++            let (map, key, next) = if cursor == d && d + DAY <= w.end {
++                used_day = true;
++                (&self.days, d, d + DAY)
++            } else {
++                used_hour = true;
++                let hour = cursor.div_euclid(HOUR) * HOUR;
++                (&self.hours, hour, hour + HOUR)
++            };
++            // Absent buckets are empty. Partially covered hours can only be
++            // selected at the exact same clipped boundary (see covers).
++            if let Some(row) = map.get(&key) {
++                if cat == 0 {
++                    for item in row { total.add(*item); }
++                } else {
++                    total.add(row[cat]);
++                }
++            }
++            cursor = next;
++        }
++        let grain = match (used_day, used_hour) {
++            (true, true) => "day+hour", (true, _) => "day", _ => "hour",
++        };
++        (json!([total.n, total.cost, total.success, total.fail, total.gift]), grain)
 +    }
 +}
 --- a/backend/src/api/mod.rs
@@ -510,14 +698,29 @@
 
      let mut q = query.clone();
      let allowed_target_user = resolve_log_query_scope(&state.db, &claims, &mut q).await?;
-@@ -455,76 +444,34 @@
+@@ -455,76 +444,57 @@
      } else {
          None
      };
 -    let (stats_where, stats_binds) = match &stats_owned {
 -        Some((w, b)) => (w.as_str(), b.as_slice()),
 -        None => (where_clause.as_str(), binds.as_slice()),
--    };
++    // Only the unfiltered administrator time series can use the cross-tab cube.
++    // Check the complete resolved predicate (including conditions after action_type).
++    let mut series = q.clone();
++    series.action_type = None;
++    let (time_clause, bounds) = build_log_where(&claims, &series, allowed_target_user);
++    let scope = crate::report_guard::key(("admin-series-v3", &claims.sub, &claims.role, allowed_target_user))?;
++    let bucket = if claims.role == "admin" && bounds.len() == 2
++        && time_clause == " WHERE 1=1 AND l.created_at >= ?::timestamptz AND l.created_at < ?::timestamptz"
++    {
++        crate::rollup::Window::new(scope, &bounds).zip(crate::rollup::category(q.action_type.as_deref()))
++    } else { None };
++    let key = if bucket.is_some() {
++        crate::report_guard::key(("rollup", scope, &bounds))?
++    } else {
++        crate::report_guard::key(("logs",&claims.sub,&claims.role,allowed_target_user,&where_clause,&binds,&stats_owned))?
+     };
 -
 -    let data_sql = state.db.format_query(&deferred_join_page_sql(
 -        LOGS_LIST_SELECT,
@@ -570,7 +773,6 @@
 -        for log in &mut logs {
 -            redact_request_log_for_user(log);
 -        }
-+    let key=crate::report_guard::key(("logs",&claims.sub,&claims.role,allowed_target_user,&where_clause,&binds,&stats_owned))?;
 +    let sql=state.db.format_query(&deferred_join_page_sql(LOGS_LIST_SELECT,LOGS_LIST_JOINS,&where_clause,per_page+1,offset));
 +    let mut logs = fetch_logs_list_rows(&state.db, &sql, &binds).await.map_err(|err| {
 +        tracing::warn!(sqlstate = ?err.as_database_error().and_then(|e| e.code()), "log list query failed");
@@ -596,7 +798,15 @@
 -        total_system_cost: Some(total_system_cost),
 -        total_gift_cost: Some(total_gift_cost),
 -    }))
-+    let (stats,mut meta)=crate::report_guard::run(&state.db,key,|tx|guarded_stats(&state.db,tx,&where_clause,&binds,stats_owned.as_ref())).await;
++    let (stats, mut meta) = crate::report_guard::run(&state.db, key, bucket, |tx| async {
++        if let Some((w, _)) = bucket {
++            let (tx, snapshot) = crate::rollup::Snapshot::load(tx, w, &bounds).await?;
++            Ok((tx, crate::report_guard::Report::Rollup(snapshot)))
++        } else {
++            let (tx, data) = guarded_stats(&state.db, tx, &where_clause, &binds, stats_owned.as_ref()).await?;
++            Ok((tx, crate::report_guard::Report::Raw(data)))
++        }
++    }).await;
 +    let rich=crate::report_guard::wants_meta(&headers);
 +    let mut result=if let Some(data)=stats {
 +        let (total,total_cost,success_count,fail_count,gift):(i64,f64,i64,i64,f64)=serde_json::from_value(data)?;
@@ -645,7 +855,7 @@
          for row in rows {
              merge_row(&mut result, row);
          }
-@@ -1170,26 +1166,37 @@
+@@ -1170,26 +1166,41 @@
              query = query.bind(id);
          }
          query = query.bind(&r_slice.start).bind(&r_slice.end);
@@ -688,7 +898,11 @@
 +    let zone=crate::relay::relay_settings::get_cached_site_timezone(&state.db).await;
 +    let tz=zone.parse().unwrap_or(chrono_tz::Asia::Shanghai);
 +    let key=crate::report_guard::key(("batch",&claims.sub,&claims.role,&req.user_ids,&req.start_date,&req.end_date,zone.as_ref(),chrono::Utc::now().with_timezone(&tz).date_naive()))?;
-+    let (data,meta)=crate::report_guard::run(&state.db,key,|tx|query_consumption_stats_batch(&state,tx,tz,&req.user_ids,req.start_date.as_deref(),req.end_date.as_deref())).await;
++    let (data,meta)=crate::report_guard::run(&state.db, key, None, |tx| async {
++        let (tx, data) = query_consumption_stats_batch(&state, tx, tz, &req.user_ids,
++            req.start_date.as_deref(), req.end_date.as_deref()).await?;
++        Ok((tx, crate::report_guard::Report::Raw(data)))
++    }).await;
 +    let rich=crate::report_guard::wants_meta(&headers);
 +    if data.is_none() && !rich{return Err(crate::report_guard::busy())}
 +    let mut result=data.unwrap_or_else(||serde_json::json!({}));
@@ -711,7 +925,7 @@
              return false;
 --- a/backend/src/error.rs
 +++ b/backend/src/error.rs
-@@ -36,5 +36,8 @@
+@@ -36,6 +36,9 @@
      #[error("Rate limited: {0}")]
      TooManyRequests(String),
 
@@ -720,15 +934,20 @@
 +
      #[error("Upstream error: {0}")]
      UpstreamError(String),
-@@ -72,4 +75,5 @@
+
+@@ -71,6 +74,7 @@
+             Self::BadRequest(_) => 400,
              Self::Conflict(_) => 409,
              Self::TooManyRequests(_) => 429,
 +            Self::ServiceUnavailable(_) => 503,
              Self::UpstreamError(_) | Self::Reqwest(_) => 502,
              _ => 500,
-@@ -95,4 +99,5 @@
+         }
+@@ -94,6 +98,7 @@
+             AppError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg, None, false),
              AppError::Conflict(msg) => (StatusCode::CONFLICT, msg, None, false),
              AppError::TooManyRequests(msg) => (StatusCode::TOO_MANY_REQUESTS, msg, None, false),
 +            AppError::ServiceUnavailable(msg) => (StatusCode::SERVICE_UNAVAILABLE, msg, None, false),
              AppError::UpstreamError(msg) => (StatusCode::BAD_GATEWAY, msg, None, true),
              AppError::UpstreamHttpError(status, msg, headers) => {
+                 let status_code = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
