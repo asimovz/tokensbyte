@@ -1712,8 +1712,63 @@ where
     Ok(())
 }
 
-/// 清理孤儿预记录日志（status_code=0 且超过 30 分钟）
+/// 跨节点互斥锁名：三节点每 5 分钟都会触发，同一时刻只允许一个节点执行单轮清理。
+const ORPHAN_CLEANUP_LOCK_KEY: &str = "cron_orphan_pending_logs";
+
+/// 清理孤儿预记录日志（status_code=0 且超过 30 分钟）。
+/// 会话级 advisory 锁必须加在固定连接上并持有到本轮结束，抢不到锁的节点直接跳过。
 pub async fn cleanup_orphan_pending_logs(state: &Arc<AppState>) {
+    let mut lock_conn = match state.db.pool.acquire().await {
+        Ok(conn) => conn,
+        Err(e) => {
+            tracing::error!("[OrphanCleanup] 获取咨询锁连接失败，本轮跳过: {:?}", e);
+            return;
+        }
+    };
+    let got_lock = match sqlx::query_scalar::<_, bool>(&state.db.format_query(
+        "SELECT pg_try_advisory_lock(hashtext(?))",
+    ))
+    .bind(ORPHAN_CLEANUP_LOCK_KEY)
+    .fetch_one(&mut *lock_conn)
+    .await
+    {
+        Ok(got) => got,
+        Err(e) => {
+            tracing::error!("[OrphanCleanup] 咨询锁申请失败，本轮跳过: {:?}", e);
+            return;
+        }
+    };
+    if !got_lock {
+        return;
+    }
+
+    cleanup_orphan_pending_logs_once(state).await;
+
+    match sqlx::query_scalar::<_, bool>(&state.db.format_query(
+        "SELECT pg_advisory_unlock(hashtext(?))",
+    ))
+    .bind(ORPHAN_CLEANUP_LOCK_KEY)
+    .fetch_one(&mut *lock_conn)
+    .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::error!("[OrphanCleanup] 咨询锁释放返回 false，该连接可能已不持有锁");
+        }
+        Err(e) => {
+            tracing::error!("[OrphanCleanup] 咨询锁释放失败，尝试释放连接全部咨询锁: {:?}", e);
+            if let Err(e) = sqlx::query("SELECT pg_advisory_unlock_all()")
+                .execute(&mut *lock_conn)
+                .await
+            {
+                tracing::error!("[OrphanCleanup] 释放连接咨询锁失败: {:?}", e);
+            }
+        }
+    }
+}
+
+/// 单轮清理：一次查出全部命中行并顺序处理完，不分批。
+async fn cleanup_orphan_pending_logs_once(state: &Arc<AppState>) {
     let orphans: Vec<i64> = match sqlx::query_scalar(&state.db.format_query(
         "SELECT id FROM logs \
              WHERE is_completed = 0 AND status_code = 0 \

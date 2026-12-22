@@ -190,18 +190,17 @@ async fn main() -> anyhow::Result<()> {
         },
     ));
 
-    // This sweep is also unscoped and can close an active stream by age alone.
-    if recovery_mode.allows_legacy_sweeps() {
-        bg_handles.push(spawn_cron_task(
-            state.clone(),
-            shutdown_rx.clone(),
-            300,
-            "OrphanLogsCleanup",
-            |s| async move {
-                relay::proxy::cleanup_orphan_pending_logs(&s).await;
-            },
-        ));
-    }
+    // 每 5 分钟单轮清理超过 30 分钟的 pending；由 advisory lock 选出唯一执行节点。
+    // 启动恢复仍由 PENDING_LOG_RECOVERY_MODE 门控，不在这里执行。
+    bg_handles.push(spawn_cron_task(
+        state.clone(),
+        shutdown_rx.clone(),
+        300,
+        "OrphanLogsCleanup",
+        |s| async move {
+            relay::proxy::cleanup_orphan_pending_logs(&s).await;
+        },
+    ));
 
     // 6. 每日维护（下一次 UTC 21:00 = 站点 05:00）：日志正文按 id 窗口三台分片清理，
     //    归档 / TOS 过期 / 火山素材保留清理由抢到协调者锁的一台执行

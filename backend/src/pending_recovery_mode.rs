@@ -1,7 +1,8 @@
-//! The legacy sweeps cannot distinguish a stale request from a live request owned
-//! by another replica. Both are gated by the same setting to prevent bypasses.
-//! `legacy_single_instance` is for isolated compatibility testing only; even on
-//! one instance the age-only sweep can misclassify a long request.
+//! The legacy startup recovery cannot distinguish a stale request from a live
+//! request owned by another replica, so it remains gated by this setting.
+//! `legacy_single_instance` is for isolated compatibility testing only.
+//! The scheduled age-only orphan sweep is separate and uses an advisory-lock
+//! leader; it is not controlled by this switch.
 
 use std::ffi::OsStr;
 
