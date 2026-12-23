@@ -21,9 +21,9 @@ fn normalize_token_name(name: &str) -> AppResult<String> {
     if trimmed.is_empty() {
         return Err(AppError::BadRequest("令牌名称不能为空".to_string()));
     }
-    if trimmed.chars().count() > 24 {
+    if trimmed.chars().count() > 36 {
         return Err(AppError::BadRequest(
-            "令牌名称长度不能超过 24 个字符".to_string(),
+            "令牌名称长度不能超过 36 个字符".to_string(),
         ));
     }
     use std::sync::OnceLock;

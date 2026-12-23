@@ -234,7 +234,7 @@
     "api_quickstart": "Bắt đầu nhanh API",
     "back_to_list": "Quay lại danh sách",
     "name_required": "Vui lòng nhập tên token",
-    "name_max_length": "Tên token không được quá 24 ký tự",
+    "name_max_length": "Tên token không được quá 36 ký tự",
     "name_invalid_chars": "Không hỗ trợ dấu câu",
     "rps_limit": "Giới hạn RPS",
     "rpm_limit": "Giới hạn RPM",

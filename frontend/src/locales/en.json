@@ -307,7 +307,7 @@
     "api_quickstart": "API Quick Start",
     "back_to_list": "Back to list",
     "name_required": "Please enter a token name",
-    "name_max_length": "Token name cannot exceed 24 characters",
+    "name_max_length": "Token name cannot exceed 36 characters",
     "name_invalid_chars": "Punctuation is not allowed",
     "rps_limit": "RPS Limit",
     "rpm_limit": "RPM Limit",

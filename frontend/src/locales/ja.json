@@ -216,7 +216,7 @@
     "api_quickstart": "API クイックスタート",
     "back_to_list": "リストに戻る",
     "name_required": "トークン名を入力してください",
-    "name_max_length": "トークン名は 24 文字以内です",
+    "name_max_length": "トークン名は 36 文字以内です",
     "name_invalid_chars": "句読点は使用できません",
     "rps_limit": "RPS 制限",
     "rpm_limit": "RPM 制限",

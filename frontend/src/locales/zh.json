@@ -306,7 +306,7 @@
     "api_quickstart": "API 快速入门",
     "back_to_list": "返回列表",
     "name_required": "请输入令牌名称",
-    "name_max_length": "令牌名称不能超过 24 个字符",
+    "name_max_length": "令牌名称不能超过 36 个字符",
     "name_invalid_chars": "不支持标点符号",
     "rps_limit": "RPS 限制",
     "rpm_limit": "RPM 限制",

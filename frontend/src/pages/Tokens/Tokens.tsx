@@ -979,7 +979,7 @@ const Tokens: React.FC = () => {
                       label={<Text style={{ fontSize: '14px', fontWeight: 500, color: isLight ? '#09090b' : '#fafafa' }}>{t('tokens.name')}</Text>} 
                       rules={[
                         { required: true, message: t('tokens.name_required') },
-                        { max: 24, message: t('tokens.name_max_length') },
+                        { max: 36, message: t('tokens.name_max_length') },
                         {
                           pattern: /^[\p{L}\p{N}\s_-]+$/u,
                           message: t('tokens.name_invalid_chars'),
@@ -988,7 +988,7 @@ const Tokens: React.FC = () => {
                       initialValue="default"
                       style={{ marginBottom: '20px' }}
                     >
-                      <Input placeholder="e.g. Project A" size="large" style={inputStyle} className="shadcn-input" maxLength={24} />
+                      <Input placeholder="e.g. Project A" size="large" style={inputStyle} className="shadcn-input" maxLength={36} />
                     </Form.Item>
                   </Col>
 

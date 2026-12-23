@@ -216,7 +216,7 @@
     "api_quickstart": "API 빠른 시작",
     "back_to_list": "목록으로",
     "name_required": "토큰 이름을 입력하세요",
-    "name_max_length": "토큰 이름은 24자를 초과할 수 없습니다",
+    "name_max_length": "토큰 이름은 36자를 초과할 수 없습니다",
     "name_invalid_chars": "문장 부호는 사용할 수 없습니다",
     "rps_limit": "RPS 제한",
     "rpm_limit": "RPM 제한",
