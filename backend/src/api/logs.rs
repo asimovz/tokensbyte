@@ -121,6 +121,7 @@ fn build_log_where(
     claims: &auth::Claims,
     query: &LogQuery,
     allowed_target_user: bool,
+    group_user_ids: Option<&[String]>,
 ) -> (String, Vec<String>) {
     let mut sql = " WHERE 1=1".to_string();
     let mut binds: Vec<String> = Vec::new();
@@ -143,10 +144,24 @@ fn build_log_where(
         binds.push(uid.clone());
     }
 
-    if let Some(ref group) = query.user_group {
-        if !group.is_empty() {
-            sql.push_str(" AND EXISTS (SELECT 1 FROM users xu WHERE xu.id = l.user_id AND xu.user_group = ?)");
-            binds.push(group.clone());
+    if let Some(ids) = group_user_ids {
+        match ids.len() {
+            0 => sql.push_str(" AND 1=0"),
+            1 => {
+                sql.push_str(" AND l.user_id = ?");
+                binds.push(ids[0].clone());
+            }
+            _ => {
+                sql.push_str(" AND l.user_id IN (");
+                for i in 0..ids.len() {
+                    if i > 0 {
+                        sql.push_str(", ");
+                    }
+                    sql.push('?');
+                }
+                sql.push(')');
+                binds.extend(ids.iter().cloned());
+            }
         }
     }
 
@@ -184,7 +199,9 @@ fn build_log_where(
 
     if query.error_only.unwrap_or(0) == 1 {
         // “全部错误”：排除处理中(0) 与 2xx/3xx 成功
-        sql.push_str(" AND l.status_code <> 0 AND NOT (l.status_code >= 200 AND l.status_code < 400)");
+        sql.push_str(
+            " AND l.status_code <> 0 AND NOT (l.status_code >= 200 AND l.status_code < 400)",
+        );
     }
 
     if let Some(ref s) = query.start_date {
@@ -330,6 +347,46 @@ pub(crate) async fn resolve_user_filter(
         .unwrap_or_else(|| "NOT_FOUND_USER".to_string()))
 }
 
+pub(crate) async fn resolve_user_group_ids(
+    db: &crate::db::Database,
+    group_key: &str,
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar::<_, String>(
+        &db.format_query("SELECT id FROM users WHERE user_group = ? ORDER BY id"),
+    )
+    .bind(group_key)
+    .fetch_all(&db.pool)
+    .await
+}
+
+pub(crate) async fn resolve_user_group_filter(
+    db: &crate::db::Database,
+    group: Option<&str>,
+) -> Result<Option<Vec<String>>, sqlx::Error> {
+    match group.map(str::trim).filter(|g| !g.is_empty()) {
+        Some(key) => Ok(Some(resolve_user_group_ids(db, key).await?)),
+        None => Ok(None),
+    }
+}
+
+fn validate_log_query_time_range(query: &LogQuery) -> AppResult<()> {
+    let tz = date_helper::default_timedisplay_tz();
+    let result = if query.wallet_summary == Some(1) {
+        date_helper::validate_time_range_optional(
+            query.start_date.as_deref(),
+            query.end_date.as_deref(),
+            tz,
+        )
+    } else {
+        date_helper::validate_time_range_required(
+            query.start_date.as_deref(),
+            query.end_date.as_deref(),
+            tz,
+        )
+    };
+    result.map_err(AppError::BadRequest)
+}
+
 pub(crate) async fn fetch_logs_count(
     db: &crate::db::Database,
     where_clause: &str,
@@ -440,14 +497,17 @@ pub async fn list_logs(
     Extension(claims): Extension<auth::Claims>,
     Query(query): Query<LogQuery>,
 ) -> AppResult<Json<LogListResponse>> {
+    validate_log_query_time_range(&query)?;
     let page = query.page.unwrap_or(1).max(1);
     let per_page = query.per_page.unwrap_or(20).min(100);
     let offset = (page - 1) * per_page;
 
     let mut q = query.clone();
     let allowed_target_user = resolve_log_query_scope(&state.db, &claims, &mut q).await?;
+    let group_user_ids = resolve_user_group_filter(&state.db, q.user_group.as_deref()).await?;
 
-    let (where_clause, binds) = build_log_where(&claims, &q, allowed_target_user);
+    let (where_clause, binds) =
+        build_log_where(&claims, &q, allowed_target_user, group_user_ids.as_deref());
 
     // 无 start_date 时汇总默认近 30 天，避免全历史扫描
     let stats_owned = if query.start_date.is_none() {
@@ -650,12 +710,15 @@ pub async fn export_logs(
     Extension(claims): Extension<auth::Claims>,
     Query(query): Query<LogQuery>,
 ) -> Result<Response, AppError> {
+    validate_log_query_time_range(&query)?;
     let is_admin = claims.role == "admin";
 
     let mut q = query.clone();
     let allowed_target_user = resolve_log_query_scope(&state.db, &claims, &mut q).await?;
+    let group_user_ids = resolve_user_group_filter(&state.db, q.user_group.as_deref()).await?;
 
-    let (where_clause, binds) = build_log_where(&claims, &q, allowed_target_user);
+    let (where_clause, binds) =
+        build_log_where(&claims, &q, allowed_target_user, group_user_ids.as_deref());
     let total = fetch_logs_count(&state.db, &where_clause, &binds).await?;
 
     if total > EXPORT_LIMIT {

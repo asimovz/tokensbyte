@@ -43,6 +43,14 @@ interface HaLog {
 
 const todayRange = (): [dayjs.Dayjs, dayjs.Dayjs] => [dayjs().startOf('day'), dayjs().endOf('day')];
 
+function isValidHaDateRange(range: [dayjs.Dayjs | null, dayjs.Dayjs | null]): boolean {
+  const [from, to] = range;
+  if (!from?.isValid() || !to?.isValid()) return false;
+  const first = from.startOf('day');
+  const last = to.startOf('day');
+  return !last.isBefore(first) && !last.isAfter(first.add(1, 'month').subtract(1, 'day'));
+}
+
 const HaLogs: React.FC = () => {
   const { message } = App.useApp();
   const [logs, setLogs] = useState<HaLog[]>([]);
@@ -62,6 +70,11 @@ const HaLogs: React.FC = () => {
     const range = opt?.range ?? dateRange;
     const sb = opt?.sb ?? sortBy;
     const so = opt?.so ?? sortOrder;
+
+    if (!isValidHaDateRange(range)) {
+      message.warning('请选择时间范围，且不能超过 1 个月');
+      return;
+    }
 
     try {
       setLoading(true);
@@ -118,7 +131,11 @@ const HaLogs: React.FC = () => {
           onChange={(v) => setDateRange(v ? [v[0], v[1]] : [null, null])}
           style={{ width: 240 }}
           placeholder={['开始日期', '结束日期']}
-          allowClear
+          allowClear={false}
+          allowEmpty={[false, false]}
+          disabledDate={(date, { from, type }) =>
+            !!from && type === 'date' && date.isAfter(from.startOf('day').add(1, 'month').subtract(1, 'day'), 'day')
+          }
         />
         <Button type="primary" onClick={() => fetchLogs({ p: 1 })}>
           查询

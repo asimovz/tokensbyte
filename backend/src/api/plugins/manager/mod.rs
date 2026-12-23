@@ -1209,6 +1209,13 @@ async fn get_ha_logs(
         return Err(AppError::Forbidden("需要管理员权限".into()));
     }
 
+    crate::api::date_helper::validate_time_range_required(
+        query.date_from.as_deref(),
+        query.date_to.as_deref(),
+        crate::api::date_helper::default_timedisplay_tz(),
+    )
+    .map_err(AppError::BadRequest)?;
+
     let page_size = query.page_size.unwrap_or(15).clamp(1, 100);
     let keyword = query.keyword.as_deref().unwrap_or("").trim();
     let kw = (!keyword.is_empty()).then(|| format!("%{keyword}%"));
@@ -1224,11 +1231,23 @@ async fn get_ha_logs(
     };
 
     // 日期范围条件（复用带时区解析，避免 UTC 偏移问题）
-    let df_val = query.date_from.as_deref().filter(|s| !s.is_empty()).map(|s| {
-        crate::api::date_helper::parse_timestamptz_bind(s, false, crate::api::date_helper::default_timedisplay_tz())
-    });
+    let df_val = query
+        .date_from
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            crate::api::date_helper::parse_timestamptz_bind(
+                s,
+                false,
+                crate::api::date_helper::default_timedisplay_tz(),
+            )
+        });
     let dt_val = query.date_to.as_deref().filter(|s| !s.is_empty()).map(|s| {
-        crate::api::date_helper::parse_timestamptz_bind(s, true, crate::api::date_helper::default_timedisplay_tz())
+        crate::api::date_helper::parse_timestamptz_bind(
+            s,
+            true,
+            crate::api::date_helper::default_timedisplay_tz(),
+        )
     });
     let has_date = df_val.is_some() || dt_val.is_some();
 
@@ -1238,22 +1257,42 @@ async fn get_ha_logs(
         conds.push("(l.log_id LIKE ? OR l.model LIKE ? OR h.group_aid LIKE ? \
                     OR EXISTS (SELECT 1 FROM users u2 WHERE u2.id = l.user_id AND (u2.uid LIKE ? OR u2.username LIKE ?)))");
     }
-    if df_val.is_some() { conds.push("h.created_at >= ?::timestamptz"); }
+    if df_val.is_some() {
+        conds.push("h.created_at >= ?::timestamptz");
+    }
     // `is_end = true` 会将日期解析为次日的 0点，所以这里改为 `<` 半开区间
-    if dt_val.is_some() { conds.push("h.created_at < ?::timestamptz"); }
-    let where_sql = if conds.is_empty() { String::new() } else { format!(" WHERE {}", conds.join(" AND ")) };
+    if dt_val.is_some() {
+        conds.push("h.created_at < ?::timestamptz");
+    }
+    let where_sql = if conds.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", conds.join(" AND "))
+    };
 
     macro_rules! bind_where {
         ($q:expr) => {{
             let mut q = $q;
-            if let Some(ref k) = kw { for _ in 0..5 { q = q.bind(k); } }
-            if let Some(ref df) = df_val { q = q.bind(df); }
-            if let Some(ref dt) = dt_val { q = q.bind(dt); }
+            if let Some(ref k) = kw {
+                for _ in 0..5 {
+                    q = q.bind(k);
+                }
+            }
+            if let Some(ref df) = df_val {
+                q = q.bind(df);
+            }
+            if let Some(ref dt) = dt_val {
+                q = q.bind(dt);
+            }
             q
         }};
     }
 
-    let join = if kw.is_some() || has_date { "INNER JOIN" } else { "LEFT JOIN" };
+    let join = if kw.is_some() || has_date {
+        "INNER JOIN"
+    } else {
+        "LEFT JOIN"
+    };
     let count_sql = state.db.format_query(&format!(
         "SELECT COUNT(*) FROM ha_usage_logs h {join} logs l ON l.id = h.log_id{where_sql}"
     ));

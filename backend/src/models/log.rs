@@ -155,6 +155,7 @@ pub struct RequestLog {
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct LogQuery {
+    pub wallet_summary: Option<u8>,
     pub page: Option<i64>,
     pub per_page: Option<i64>,
     pub user_id: Option<String>,

@@ -7,8 +7,8 @@
 
 use crate::api::logs::{
     deferred_join_page_sql, fetch_logs_count, push_created_at_bound, redact_log_match_ids_for_user,
-    resolve_user_filter, user_allow_view_log_details, SQL_BILLING_SETTLE_FLAGS,
-    SQL_VISION_ACTION_FILTER,
+    resolve_user_filter, resolve_user_group_filter, user_allow_view_log_details,
+    SQL_BILLING_SETTLE_FLAGS, SQL_VISION_ACTION_FILTER,
 };
 use crate::auth;
 use crate::error::{AppError, AppResult};
@@ -25,7 +25,11 @@ use axum::{
 use std::sync::Arc;
 
 /// 构建任务日志公共 WHERE（仅 logs 列，COUNT 无需 JOIN）
-fn build_task_log_where(claims: &auth::Claims, query: &TaskLogQuery) -> (String, Vec<String>) {
+fn build_task_log_where(
+    claims: &auth::Claims,
+    query: &TaskLogQuery,
+    group_user_ids: Option<&[String]>,
+) -> (String, Vec<String>) {
     let mut where_clause = " WHERE l.status_code = 200".to_string();
     let mut binds: Vec<String> = Vec::new();
 
@@ -37,10 +41,24 @@ fn build_task_log_where(claims: &auth::Claims, query: &TaskLogQuery) -> (String,
         binds.push(uid.clone());
     }
 
-    if let Some(ref group) = query.user_group {
-        if !group.is_empty() {
-            where_clause.push_str(" AND EXISTS (SELECT 1 FROM users xu WHERE xu.id = l.user_id AND xu.user_group = ?)");
-            binds.push(group.clone());
+    if let Some(ids) = group_user_ids {
+        match ids.len() {
+            0 => where_clause.push_str(" AND 1=0"),
+            1 => {
+                where_clause.push_str(" AND l.user_id = ?");
+                binds.push(ids[0].clone());
+            }
+            _ => {
+                where_clause.push_str(" AND l.user_id IN (");
+                for i in 0..ids.len() {
+                    if i > 0 {
+                        where_clause.push_str(", ");
+                    }
+                    where_clause.push('?');
+                }
+                where_clause.push(')');
+                binds.extend(ids.iter().cloned());
+            }
         }
     }
 
@@ -100,6 +118,15 @@ fn build_task_log_where(claims: &auth::Claims, query: &TaskLogQuery) -> (String,
     (where_clause, binds)
 }
 
+fn validate_task_log_time_range(query: &TaskLogQuery) -> AppResult<()> {
+    crate::api::date_helper::validate_time_range_required(
+        query.start_date.as_deref(),
+        query.end_date.as_deref(),
+        crate::api::date_helper::default_timedisplay_tz(),
+    )
+    .map_err(AppError::BadRequest)
+}
+
 const TASK_LIST_JOINS: &str = " LEFT JOIN channels c ON l.channel_id = c.id \
          LEFT JOIN channel_configs cc ON l.channel_config_id = cc.id \
          LEFT JOIN users u ON l.user_id = u.id";
@@ -130,6 +157,7 @@ pub async fn list_task_logs(
     Extension(claims): Extension<auth::Claims>,
     Query(query): Query<TaskLogQuery>,
 ) -> AppResult<Json<TaskLogListResponse>> {
+    validate_task_log_time_range(&query)?;
     let page = query.page.unwrap_or(1).max(1);
     let per_page = query.per_page.unwrap_or(20).min(100);
     let offset = (page - 1) * per_page;
@@ -140,8 +168,9 @@ pub async fn list_task_logs(
             q.user_id = Some(resolve_user_filter(&state.db, uid).await?);
         }
     }
+    let group_user_ids = resolve_user_group_filter(&state.db, q.user_group.as_deref()).await?;
 
-    let (where_clause, binds) = build_task_log_where(&claims, &q);
+    let (where_clause, binds) = build_task_log_where(&claims, &q, group_user_ids.as_deref());
 
     // allow_details 仅告知前端可否展开完整详情；媒体预览走下方 preview_urls，不依赖该开关
     let allow_details = if claims.role == "admin" {
@@ -272,6 +301,7 @@ pub async fn export_task_logs(
     Extension(claims): Extension<auth::Claims>,
     Query(query): Query<TaskLogQuery>,
 ) -> Result<Response, AppError> {
+    validate_task_log_time_range(&query)?;
     let is_admin = claims.role == "admin";
 
     let mut q = query.clone();
@@ -280,8 +310,9 @@ pub async fn export_task_logs(
             q.user_id = Some(resolve_user_filter(&state.db, uid).await?);
         }
     }
+    let group_user_ids = resolve_user_group_filter(&state.db, q.user_group.as_deref()).await?;
 
-    let (where_clause, binds) = build_task_log_where(&claims, &q);
+    let (where_clause, binds) = build_task_log_where(&claims, &q, group_user_ids.as_deref());
     let total = fetch_logs_count(&state.db, &where_clause, &binds).await?;
 
     if total > TASK_EXPORT_LIMIT {
@@ -460,7 +491,9 @@ pub async fn cancel_task_log(
 
     let Some((pre_deduction, pre_deduct_gift, token_id_opt, channel_id_opt)) = log_data else {
         tracing::error!("[Refund] 取消后读取凭证失败，保留原状态");
-        return Ok(Json(serde_json::json!({"message":"上游已取消，退款状态待核实"})));
+        return Ok(Json(
+            serde_json::json!({"message":"上游已取消，退款状态待核实"}),
+        ));
     };
     if !crate::relay::task::execute_refund_tx(
         &state,
@@ -473,8 +506,11 @@ pub async fn cancel_task_log(
         "用户主动取消任务，预扣费已退回",
         499,
     )
-    .await {
-        return Ok(Json(serde_json::json!({"message":"上游已取消，退款状态待核实"})));
+    .await
+    {
+        return Ok(Json(
+            serde_json::json!({"message":"上游已取消，退款状态待核实"}),
+        ));
     }
     tracing::info!(
         "[CancelTaskLog] 任务已取消 log_id={}, refunded={:.6}",

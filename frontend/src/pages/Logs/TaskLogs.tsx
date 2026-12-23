@@ -15,6 +15,7 @@ import dayjs from 'dayjs';
 import utc from 'dayjs/plugin/utc';
 import { formatApiDateTime } from '../../utils/timedisplay';
 import { toDateRangeParams } from '../../utils/dateRangeParams';
+import { lastLogMinute } from './logRange';
 import { useLogDetailLoader } from '../../hooks/useLogDetailLoader';
 import { parsePluginTagMeta } from '../../utils/pluginTagMeta';
 dayjs.extend(utc);
@@ -25,6 +26,15 @@ import { useThemeStore } from '../../store/theme';
 const { RangePicker } = DatePicker;
 const { Text } = Typography;
 const { useBreakpoint } = Grid;
+
+function isValidTaskLogRange(range: any): boolean {
+  const start = range?.[0];
+  const end = range?.[1];
+  if (!start?.isValid?.() || !end?.isValid?.()) return false;
+  const first = start.startOf('minute');
+  const last = end.startOf('minute');
+  return !last.isBefore(first) && !last.isAfter(lastLogMinute(first));
+}
 
 interface TaskLog {
   id: number;
@@ -319,10 +329,14 @@ const TaskLogs: React.FC = () => {
   };
 
   const fetchLogs = useCallback(async (current = 1, size = 20) => {
+    const v = form.getFieldsValue();
+    if (!isValidTaskLogRange(v.dateRange)) {
+      message.warning('请选择时间范围，且不能超过 1 个月');
+      return;
+    }
     const signal = queryGuardRef.current.begin();
     setLoading(true);
     try {
-      const v = form.getFieldsValue();
       const params: any = { page: current, per_page: size };
       if (subTypeFilter) {
         if (subTypeFilter === '图片') params.action_type = 'image';
@@ -395,9 +409,13 @@ const TaskLogs: React.FC = () => {
   }, [page, pageSize, actionTypeFilter, subTypeFilter]);
 
   const handleExport = async () => {
+    const v = form.getFieldsValue();
+    if (!isValidTaskLogRange(v.dateRange)) {
+      message.warning('请选择时间范围，且不能超过 1 个月');
+      return;
+    }
     setExporting(true);
     try {
-      const v = form.getFieldsValue();
       const params: any = {};
       if (v.action_type) params.action_type = v.action_type;
       if (v.model && v.model.trim()) params.model = v.model.trim();
@@ -731,6 +749,11 @@ const TaskLogs: React.FC = () => {
             <RangePicker
               showTime={{ format: 'HH:mm' }}
               format="YYYY-MM-DD HH:mm"
+              allowClear={false}
+              allowEmpty={[false, false]}
+              disabledDate={(date, { from, type }) =>
+                !!from && type === 'date' && date.isAfter(lastLogMinute(from), 'day')
+              }
               placeholder={[t('logs.start_date', '开始时间'), t('logs.end_date', '结束时间')]}
               className="font-size-12"
               style={{ width: 380, fontSize: 12, height: 32 }}

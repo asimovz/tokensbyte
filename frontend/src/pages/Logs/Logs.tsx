@@ -19,7 +19,7 @@ import useAuthStore from '../../store/auth';
 import { useThemeStore } from '../../store/theme';
 import type { RequestLog } from '../../types';
 import dayjs from 'dayjs';
-import { formatApiDateTime, resolveTimedisplay, timedisplayOffsetSuffix } from '../../utils/timedisplay';
+import { formatApiDateTime, resolveTimedisplay } from '../../utils/timedisplay';
 import { lastLogMinute, LOG_MINUTE_FORMAT, logDisplayZone, logRangeParams, todayInZone, type LogRange } from './logRange';
 import { useLogDetailLoader } from '../../hooks/useLogDetailLoader';
 import { parsePluginTagMeta } from '../../utils/pluginTagMeta';
@@ -215,7 +215,6 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
   const displayZone = resolveTimedisplay();
   const zone = useMemo(() => logDisplayZone(displayZone), [displayZone]);
   const [dateRange, setDateRange] = useState<LogRange>(() => todayInZone(zone));
-  const rangeHint = t('logs.range_hint', '起止时间必填，查询范围不能超过 1 个月');
   const invalidRange = !useMemo(() => logRangeParams(dateRange, zone), [dateRange, zone]);
   const [exporting, setExporting] = useState(false);
   const [stats, setStats] = useState<LogStats | null>(null);
@@ -900,9 +899,6 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
               className="font-size-12"
               style={{ width: '100%', fontSize: 12, height: 32 }}
             />
-            <Text type={invalidRange ? 'danger' : 'secondary'} style={{ fontSize: 12 }} aria-live="polite">
-              {rangeHint}{timedisplayOffsetSuffix(zone)}
-            </Text>
           </div>
           <Space size={8} style={{ marginLeft: screens.xs ? 0 : 'auto' }}>
             <Button type="primary" icon={<Search size={14} />} onClick={() => fetchLogs()} loading={loading} disabled={loading || invalidRange} style={{ height: 32, borderRadius: 6, fontSize: 12, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>{t('logs.query', '查询')}</Button>

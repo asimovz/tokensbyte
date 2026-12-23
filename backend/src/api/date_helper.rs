@@ -61,27 +61,34 @@ fn naive_local_to_utc(ndt: NaiveDateTime, tz: chrono_tz::Tz) -> DateTime<Utc> {
     }
 }
 
-/// 解析单侧边界为 UTC 绝对时刻。
+/// 严格解析单侧边界；解析失败返回 `None`，不回落今天。
 /// `is_end=true` 时返回**半开上界**（不含）：纯日期为次日 00:00；带时刻的闭区间末日则 +1ms。
-pub fn parse_instant_bound(raw_date: &str, is_end: bool, tz: chrono_tz::Tz) -> DateTime<Utc> {
+pub fn parse_instant_bound_strict(
+    raw_date: &str,
+    is_end: bool,
+    tz: chrono_tz::Tz,
+) -> Option<DateTime<Utc>> {
     let s = raw_date.trim();
+    if s.is_empty() {
+        return None;
+    }
     if let Some(dt) = parse_absolute_datetime(s) {
-        return if is_end {
+        return Some(if is_end {
             dt + Duration::milliseconds(1)
         } else {
             dt
-        };
+        });
     }
 
     // 无偏移时刻：按 timedisplay 解释（含 `YYYY-MM-DD HH:mm:ss` 与 ISO 无 Z）
     for fmt in NAIVE_LOCAL_DT_FORMATS {
         if let Ok(ndt) = NaiveDateTime::parse_from_str(s, fmt) {
             let utc = naive_local_to_utc(ndt, tz);
-            return if is_end {
+            return Some(if is_end {
                 utc + Duration::milliseconds(1)
             } else {
                 utc
-            };
+            });
         }
     }
 
@@ -91,21 +98,75 @@ pub fn parse_instant_bound(raw_date: &str, is_end: bool, tz: chrono_tz::Tz) -> D
             // 仅当整段（或截到空白前）就是日期时，才按日历日半开；避免误吃 "2026-07-15 junk"
             let date_token = s.split(['T', ' ']).next().unwrap_or(s);
             if date_token.len() == 10 {
-                return if is_end {
+                return Some(if is_end {
                     local_day_start(day + Duration::days(1), tz)
                 } else {
                     local_day_start(day, tz)
-                };
+                });
             }
         }
     }
 
+    None
+}
+
+/// 解析单侧边界为 UTC 绝对时刻（非法输入保持历史行为回落今天）。
+pub fn parse_instant_bound(raw_date: &str, is_end: bool, tz: chrono_tz::Tz) -> DateTime<Utc> {
+    if let Some(dt) = parse_instant_bound_strict(raw_date, is_end, tz) {
+        return dt;
+    }
     let fallback = Utc::now().date_naive();
     if is_end {
         local_day_start(fallback + Duration::days(1), tz)
     } else {
         local_day_start(fallback, tz)
     }
+}
+
+fn parse_time_pair(
+    start_date: Option<&str>,
+    end_date: Option<&str>,
+    tz: chrono_tz::Tz,
+) -> Result<Option<(DateTime<Utc>, DateTime<Utc>)>, String> {
+    let start_raw = start_date.map(str::trim).filter(|s| !s.is_empty());
+    let end_raw = end_date.map(str::trim).filter(|s| !s.is_empty());
+    match (start_raw, end_raw) {
+        (None, None) => Ok(None),
+        (Some(s), Some(e)) => {
+            let start = parse_instant_bound_strict(s, false, tz)
+                .ok_or_else(|| "时间格式不正确".to_string())?;
+            let end = parse_instant_bound_strict(e, true, tz)
+                .ok_or_else(|| "时间格式不正确".to_string())?;
+            if end <= start {
+                return Err("结束时间必须晚于开始时间".to_string());
+            }
+            Ok(Some((start, end)))
+        }
+        _ => Err("开始时间和结束时间不能为空".to_string()),
+    }
+}
+
+/// 必填时间窗口：起止成对、严格解析、结束晚于开始、跨度不超过 32 天。
+pub fn validate_time_range_required(
+    start_date: Option<&str>,
+    end_date: Option<&str>,
+    tz: chrono_tz::Tz,
+) -> Result<(), String> {
+    let (start, end) = parse_time_pair(start_date, end_date, tz)?
+        .ok_or_else(|| "开始时间和结束时间不能为空".to_string())?;
+    if end - start > Duration::days(32) {
+        return Err("时间范围不能超过 1 个月".to_string());
+    }
+    Ok(())
+}
+
+/// 可选时间窗口：允许两者同时缺省；只要提供就必须成对、严格解析且结束晚于开始。
+pub fn validate_time_range_optional(
+    start_date: Option<&str>,
+    end_date: Option<&str>,
+    tz: chrono_tz::Tz,
+) -> Result<(), String> {
+    parse_time_pair(start_date, end_date, tz).map(|_| ())
 }
 
 /// 半开边界 → 可绑定的 timestamptz 文本（起点含 / 终点 exclusive）。
@@ -223,8 +284,7 @@ pub async fn resolve_user_timezone(
     user_id: &str,
     header_tz: &str,
 ) -> Result<chrono_tz::Tz, sqlx::Error> {
-    let default_site_tz =
-        crate::relay::relay_settings::get_cached_site_timezone(db).await;
+    let default_site_tz = crate::relay::relay_settings::get_cached_site_timezone(db).await;
 
     let user_tz: Option<String> = if user_id.is_empty() {
         None

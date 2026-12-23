@@ -1,7 +1,648 @@
+--- a/backend/src/api/date_helper.rs
++++ b/backend/src/api/date_helper.rs
+@@ -61,27 +61,34 @@ fn naive_local_to_utc(ndt: NaiveDateTime, tz: chrono_tz::Tz) -> DateTime<Utc> {
+     }
+ }
+ 
+-/// 解析单侧边界为 UTC 绝对时刻。
++/// 严格解析单侧边界；解析失败返回 `None`，不回落今天。
+ /// `is_end=true` 时返回**半开上界**（不含）：纯日期为次日 00:00；带时刻的闭区间末日则 +1ms。
+-pub fn parse_instant_bound(raw_date: &str, is_end: bool, tz: chrono_tz::Tz) -> DateTime<Utc> {
++pub fn parse_instant_bound_strict(
++    raw_date: &str,
++    is_end: bool,
++    tz: chrono_tz::Tz,
++) -> Option<DateTime<Utc>> {
+     let s = raw_date.trim();
++    if s.is_empty() {
++        return None;
++    }
+     if let Some(dt) = parse_absolute_datetime(s) {
+-        return if is_end {
++        return Some(if is_end {
+             dt + Duration::milliseconds(1)
+         } else {
+             dt
+-        };
++        });
+     }
+ 
+     // 无偏移时刻：按 timedisplay 解释（含 `YYYY-MM-DD HH:mm:ss` 与 ISO 无 Z）
+     for fmt in NAIVE_LOCAL_DT_FORMATS {
+         if let Ok(ndt) = NaiveDateTime::parse_from_str(s, fmt) {
+             let utc = naive_local_to_utc(ndt, tz);
+-            return if is_end {
++            return Some(if is_end {
+                 utc + Duration::milliseconds(1)
+             } else {
+                 utc
+-            };
++            });
+         }
+     }
+ 
+@@ -91,15 +98,23 @@ pub fn parse_instant_bound(raw_date: &str, is_end: bool, tz: chrono_tz::Tz) -> D
+             // 仅当整段（或截到空白前）就是日期时，才按日历日半开；避免误吃 "2026-07-15 junk"
+             let date_token = s.split(['T', ' ']).next().unwrap_or(s);
+             if date_token.len() == 10 {
+-                return if is_end {
++                return Some(if is_end {
+                     local_day_start(day + Duration::days(1), tz)
+                 } else {
+                     local_day_start(day, tz)
+-                };
++                });
+             }
+         }
+     }
+ 
++    None
++}
++
++/// 解析单侧边界为 UTC 绝对时刻（非法输入保持历史行为回落今天）。
++pub fn parse_instant_bound(raw_date: &str, is_end: bool, tz: chrono_tz::Tz) -> DateTime<Utc> {
++    if let Some(dt) = parse_instant_bound_strict(raw_date, is_end, tz) {
++        return dt;
++    }
+     let fallback = Utc::now().date_naive();
+     if is_end {
+         local_day_start(fallback + Duration::days(1), tz)
+@@ -108,6 +123,52 @@ pub fn parse_instant_bound(raw_date: &str, is_end: bool, tz: chrono_tz::Tz) -> D
+     }
+ }
+ 
++fn parse_time_pair(
++    start_date: Option<&str>,
++    end_date: Option<&str>,
++    tz: chrono_tz::Tz,
++) -> Result<Option<(DateTime<Utc>, DateTime<Utc>)>, String> {
++    let start_raw = start_date.map(str::trim).filter(|s| !s.is_empty());
++    let end_raw = end_date.map(str::trim).filter(|s| !s.is_empty());
++    match (start_raw, end_raw) {
++        (None, None) => Ok(None),
++        (Some(s), Some(e)) => {
++            let start = parse_instant_bound_strict(s, false, tz)
++                .ok_or_else(|| "时间格式不正确".to_string())?;
++            let end = parse_instant_bound_strict(e, true, tz)
++                .ok_or_else(|| "时间格式不正确".to_string())?;
++            if end <= start {
++                return Err("结束时间必须晚于开始时间".to_string());
++            }
++            Ok(Some((start, end)))
++        }
++        _ => Err("开始时间和结束时间不能为空".to_string()),
++    }
++}
++
++/// 必填时间窗口：起止成对、严格解析、结束晚于开始、跨度不超过 32 天。
++pub fn validate_time_range_required(
++    start_date: Option<&str>,
++    end_date: Option<&str>,
++    tz: chrono_tz::Tz,
++) -> Result<(), String> {
++    let (start, end) = parse_time_pair(start_date, end_date, tz)?
++        .ok_or_else(|| "开始时间和结束时间不能为空".to_string())?;
++    if end - start > Duration::days(32) {
++        return Err("时间范围不能超过 1 个月".to_string());
++    }
++    Ok(())
++}
++
++/// 可选时间窗口：允许两者同时缺省；只要提供就必须成对、严格解析且结束晚于开始。
++pub fn validate_time_range_optional(
++    start_date: Option<&str>,
++    end_date: Option<&str>,
++    tz: chrono_tz::Tz,
++) -> Result<(), String> {
++    parse_time_pair(start_date, end_date, tz).map(|_| ())
++}
++
+ /// 半开边界 → 可绑定的 timestamptz 文本（起点含 / 终点 exclusive）。
+ pub fn parse_timestamptz_bind(raw_date: &str, is_end: bool, tz: chrono_tz::Tz) -> String {
+     format_timestamptz_bind(parse_instant_bound(raw_date, is_end, tz))
+--- a/backend/src/api/logs.rs
++++ b/backend/src/api/logs.rs
+@@ -121,6 +121,7 @@ fn build_log_where(
+     claims: &auth::Claims,
+     query: &LogQuery,
+     allowed_target_user: bool,
++    group_user_ids: Option<&[String]>,
+ ) -> (String, Vec<String>) {
+     let mut sql = " WHERE 1=1".to_string();
+     let mut binds: Vec<String> = Vec::new();
+@@ -143,10 +144,24 @@ fn build_log_where(
+         binds.push(uid.clone());
+     }
+ 
+-    if let Some(ref group) = query.user_group {
+-        if !group.is_empty() {
+-            sql.push_str(" AND EXISTS (SELECT 1 FROM users xu WHERE xu.id = l.user_id AND xu.user_group = ?)");
+-            binds.push(group.clone());
++    if let Some(ids) = group_user_ids {
++        match ids.len() {
++            0 => sql.push_str(" AND 1=0"),
++            1 => {
++                sql.push_str(" AND l.user_id = ?");
++                binds.push(ids[0].clone());
++            }
++            _ => {
++                sql.push_str(" AND l.user_id IN (");
++                for i in 0..ids.len() {
++                    if i > 0 {
++                        sql.push_str(", ");
++                    }
++                    sql.push('?');
++                }
++                sql.push(')');
++                binds.extend(ids.iter().cloned());
++            }
+         }
+     }
+ 
+@@ -330,6 +345,46 @@ pub(crate) async fn resolve_user_filter(
+         .unwrap_or_else(|| "NOT_FOUND_USER".to_string()))
+ }
+ 
++pub(crate) async fn resolve_user_group_ids(
++    db: &crate::db::Database,
++    group_key: &str,
++) -> Result<Vec<String>, sqlx::Error> {
++    sqlx::query_scalar::<_, String>(
++        &db.format_query("SELECT id FROM users WHERE user_group = ? ORDER BY id"),
++    )
++    .bind(group_key)
++    .fetch_all(&db.pool)
++    .await
++}
++
++pub(crate) async fn resolve_user_group_filter(
++    db: &crate::db::Database,
++    group: Option<&str>,
++) -> Result<Option<Vec<String>>, sqlx::Error> {
++    match group.map(str::trim).filter(|g| !g.is_empty()) {
++        Some(key) => Ok(Some(resolve_user_group_ids(db, key).await?)),
++        None => Ok(None),
++    }
++}
++
++fn validate_log_query_time_range(query: &LogQuery) -> AppResult<()> {
++    let tz = date_helper::default_timedisplay_tz();
++    let result = if query.wallet_summary == Some(1) {
++        date_helper::validate_time_range_optional(
++            query.start_date.as_deref(),
++            query.end_date.as_deref(),
++            tz,
++        )
++    } else {
++        date_helper::validate_time_range_required(
++            query.start_date.as_deref(),
++            query.end_date.as_deref(),
++            tz,
++        )
++    };
++    result.map_err(AppError::BadRequest)
++}
++
+ pub(crate) async fn fetch_logs_count(
+     db: &crate::db::Database,
+     where_clause: &str,
+@@ -343,37 +398,25 @@ pub(crate) async fn fetch_logs_count(
+     q.fetch_one(&db.pool).await
+ }
+ 
+-/// COUNT + 汇总一次扫描（条件相同时替代并行两次全表聚合）
+-async fn fetch_logs_count_and_stats(
+-    db: &crate::db::Database,
+-    where_clause: &str,
+-    binds: &[String],
+-) -> Result<(i64, f64, i64, i64, f64), sqlx::Error> {
+-    let sql = db.format_query(&format!(
+-        "SELECT COUNT(*)::bigint, \
+-         COALESCE(SUM(l.cost), 0.0), \
+-         COUNT(CASE WHEN l.status_code >= 200 AND l.status_code < 400 THEN 1 END), \
+-         COUNT(CASE WHEN l.status_code >= 400 OR l.status_code < 200 THEN 1 END), \
+-         COALESCE(SUM(l.pre_deduct_gift), 0.0) \
+-         FROM logs l{}",
+-        where_clause
+-    ));
+-    let mut q = sqlx::query_as::<_, (i64, f64, i64, i64, f64)>(&sql);
+-    for v in binds {
+-        q = q.bind(v);
+-    }
+-    q.fetch_one(&db.pool).await
+-}
+-
+-async fn fetch_logs_stats(
+-    db: &crate::db::Database,
+-    where_clause: &str,
+-    binds: &[String],
+-) -> (f64, i64, i64, f64) {
+-    match fetch_logs_count_and_stats(db, where_clause, binds).await {
+-        Ok((_, cost, ok, fail, gift)) => (cost, ok, fail, gift),
+-        Err(_) => (0.0, 0, 0, 0.0),
+-    }
++// One read-only transaction for both facts; no competing COUNT scan.
++async fn guarded_stats(db:&crate::db::Database,mut tx:crate::report_guard::Tx,
++    clause:&str,binds:&[String],extra:Option<&(String,Vec<String>)>)
++    -> Result<(crate::report_guard::Tx,serde_json::Value),sqlx::Error>{
++    let (where_clause,args)=extra.map_or((clause,binds),|(c,a)|(c.as_str(),a.as_slice()));
++    let sql=db.format_query(&format!("SELECT COUNT(*)::bigint, COALESCE(SUM(l.cost),0.0),
++        COUNT(CASE WHEN l.status_code>=200 AND l.status_code<400 THEN 1 END),
++        COUNT(CASE WHEN l.status_code>=400 OR l.status_code<200 THEN 1 END),
++        COALESCE(SUM(l.pre_deduct_gift),0.0) FROM logs l{where_clause}"));
++    let mut q=sqlx::query_as::<_,(i64,f64,i64,i64,f64)>(&sql);
++    for v in args{q=q.bind(v);}
++    let (mut n,cost,ok,fail,gift)=q.fetch_one(&mut *tx).await?;
++    if extra.is_some(){
++        let sql=db.format_query(&format!("SELECT COUNT(*) FROM logs l{clause}"));
++        let mut q=sqlx::query_scalar::<_,i64>(&sql);
++        for v in binds {q=q.bind(v);}
++        n=q.fetch_one(&mut *tx).await?;
++    }
++    Ok((tx,serde_json::json!([n,cost,ok,fail,gift])))
+ }
+ 
+ async fn fetch_logs_list_rows(
+@@ -435,19 +478,95 @@ async fn resolve_log_query_scope(
+     Ok(false)
+ }
+ 
++// Accept only full archive days. Use the list's already-normalized bounds
++// (exclusive end) and the archive timezone, not the browser's calendar labels.
++fn wallet_dates(bounds: &[String], zone: chrono_tz::Tz)
++    -> Option<(chrono::NaiveDate, chrono::NaiveDate)>
++{
++    let midnight = |s: &str| {
++        let local = chrono::DateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.3f%:z")
++            .ok()?.with_timezone(&zone);
++        (local.time() == chrono::NaiveTime::MIN).then_some(local.date_naive())
++    };
++    let start = midnight(bounds.get(1)?)?;
++    let end = midnight(bounds.get(2)?)?;
++    (start < end && end <= chrono::Utc::now().with_timezone(&zone).date_naive())
++        .then_some((start, end))
++}
++
++async fn wallet_days(state: &AppState, claims: &auth::Claims, user: &str,
++    days: (chrono::NaiveDate, chrono::NaiveDate), headers: &axum::http::HeaderMap)
++    -> AppResult<Response>
++{
++    use crate::report_guard::{self, Lane, Report};
++    let (start, end) = days;
++    let key = report_guard::key(("wallet-day-v4", &claims.sub, &claims.role, user, start, end))?;
++    let (summary, meta) = report_guard::run(state, Lane::Light, key, None, |mut tx| async move {
++        // One snapshot: guard against a missing site-wide archive day. No rows
++        // for an individual user on an archived day is a legitimate zero.
++        let (covered, cost, gift) = sqlx::query_as::<_, (i64, f64, f64)>(
++            "SELECT COUNT(DISTINCT stat_date),
++                    COALESCE(SUM(total_cost) FILTER (WHERE user_id=$1), 0.0),
++                    COALESCE(SUM(total_pre_deduct_gift) FILTER (WHERE user_id=$1), 0.0)
++             FROM usage_daily_stats WHERE stat_date >= $2 AND stat_date < $3"
++        ).bind(user).bind(start).bind(end).fetch_one(&mut *tx).await?;
++        if covered != (end - start).num_days() {
++            tracing::warn!(%start, %end, covered, "wallet archive incomplete");
++            return Err(sqlx::Error::RowNotFound);
++        }
++        Ok((tx, Report::Wallet(serde_json::json!({
++            "data": [], "total_cost": cost, "total_gift_cost": gift, "total_system_cost": cost - gift
++        }))))
++    }).await;
++    let rich = report_guard::wants_meta(headers);
++    let mut result = match summary {
++        Some(data) => data,
++        None if rich => serde_json::json!({
++            "data": [], "total_cost": null, "total_gift_cost": null, "total_system_cost": null
++        }),
++        None => return Err(report_guard::busy()),
++    };
++    let when = meta["as_of"].as_str().unwrap_or("unavailable").to_owned();
++    if rich { result["_stats_meta"] = meta; }
++    Ok(([("x-stats-as-of", when.as_str()), ("cache-control", "private, no-store")],
++        Json(result)).into_response())
++}
++
+ pub async fn list_logs(
+     State(state): State<Arc<AppState>>,
+     Extension(claims): Extension<auth::Claims>,
++    headers:axum::http::HeaderMap,
+     Query(query): Query<LogQuery>,
+-) -> AppResult<Json<LogListResponse>> {
++) -> AppResult<Response> {
++    validate_log_query_time_range(&query)?;
+     let page = query.page.unwrap_or(1).max(1);
+-    let per_page = query.per_page.unwrap_or(20).min(100);
+-    let offset = (page - 1) * per_page;
++    let per_page = query.per_page.unwrap_or(20).clamp(1,100);
++    let offset = (page-1).checked_mul(per_page).ok_or_else(|| AppError::BadRequest("页码超出范围".into()))?;
+ 
+     let mut q = query.clone();
+     let allowed_target_user = resolve_log_query_scope(&state.db, &claims, &mut q).await?;
++    let group_user_ids =
++        resolve_user_group_filter(&state.db, q.user_group.as_deref()).await?;
++
++    let (where_clause, binds) = build_log_where(
++        &claims,
++        &q,
++        allowed_target_user,
++        group_user_ids.as_deref(),
++    );
+ 
+-    let (where_clause, binds) = build_log_where(&claims, &q, allowed_target_user);
++    if q.wallet_summary == Some(1) && claims.role == "admin" && allowed_target_user
++        && q.user_group.is_none()
++        && q.per_page == Some(1) && page == 1 && q.token_id.is_none()
++        && binds.len() == 3 && binds[0] != "NOT_FOUND_USER"
++        && where_clause == " WHERE 1=1 AND l.user_id = ? AND l.created_at >= ?::timestamptz AND l.created_at < ?::timestamptz"
++    {
++        let zone = crate::relay::relay_settings::get_cached_site_timezone(&state.db).await;
++        let tz = zone.parse().unwrap_or(chrono_tz::Asia::Shanghai);
++        if let Some(days) = wallet_dates(&binds, tz) {
++            return wallet_days(&state, &claims, &binds[0], days, &headers).await;
++        }
++    }
+ 
+     // 无 start_date 时汇总默认近 30 天，避免全历史扫描
+     let stats_owned = if query.start_date.is_none() {
+@@ -455,76 +574,62 @@ pub async fn list_logs(
+     } else {
+         None
+     };
+-    let (stats_where, stats_binds) = match &stats_owned {
+-        Some((w, b)) => (w.as_str(), b.as_slice()),
+-        None => (where_clause.as_str(), binds.as_slice()),
++    // Only the unfiltered administrator time series can use the cross-tab cube.
++    // Check the complete resolved predicate (including conditions after action_type).
++    let mut series = q.clone();
++    series.action_type = None;
++    let (time_clause, bounds) = build_log_where(
++        &claims,
++        &series,
++        allowed_target_user,
++        group_user_ids.as_deref(),
++    );
++    let scope = crate::report_guard::key(("admin-series-v3", &claims.sub, &claims.role, allowed_target_user))?;
++    let bucket = if claims.role == "admin" && bounds.len() == 2
++        && time_clause == " WHERE 1=1 AND l.created_at >= ?::timestamptz AND l.created_at < ?::timestamptz"
++    {
++        crate::rollup::Window::new(scope, &bounds).zip(crate::rollup::category(q.action_type.as_deref()))
++    } else { None };
++    let key = if bucket.is_some() {
++        crate::report_guard::key(("rollup", scope, &bounds))?
++    } else {
++        crate::report_guard::key(("logs",&claims.sub,&claims.role,allowed_target_user,&where_clause,&binds,&stats_owned))?
+     };
+-
+-    let data_sql = state.db.format_query(&deferred_join_page_sql(
+-        LOGS_LIST_SELECT,
+-        LOGS_LIST_JOINS,
+-        &where_clause,
+-        per_page,
+-        offset,
+-    ));
+-    let binds_data = binds.clone();
+-    let db = state.db.clone();
+-    let stats_where_owned = stats_where.to_string();
+-    let stats_binds_owned = stats_binds.to_vec();
+-
+-    // 有显式日期时 COUNT 与汇总 WHERE 相同 → 合并为一次扫描；无日期时汇总仍限近 30 天，与分页 total 分离
+-    let (total, mut logs, total_cost, success_count, fail_count, total_gift_cost) =
+-        if stats_owned.is_none() {
+-            let (agg_res, logs_res) = tokio::join!(
+-                fetch_logs_count_and_stats(&state.db, &where_clause, &binds),
+-                fetch_logs_list_rows(&db, &data_sql, &binds_data),
+-            );
+-            let (total, total_cost, success_count, fail_count, total_gift_cost) = agg_res?;
+-            (
+-                total,
+-                logs_res?,
+-                total_cost,
+-                success_count,
+-                fail_count,
+-                total_gift_cost,
+-            )
++    let sql=state.db.format_query(&deferred_join_page_sql(LOGS_LIST_SELECT,LOGS_LIST_JOINS,&where_clause,per_page+1,offset));
++    let mut logs = fetch_logs_list_rows(&state.db, &sql, &binds).await.map_err(|err| {
++        tracing::warn!(sqlstate = ?err.as_database_error().and_then(|e| e.code()), "log list query failed");
++        AppError::ServiceUnavailable("日志列表暂时无法加载，请稍后重试。".into())
++    })?;
++    let lower_bound=offset.saturating_add(logs.len() as i64);
++    logs.truncate(per_page as usize);
++    let mut allow_details=true;
++    if claims.role!="admin" {
++        allow_details=user_allow_view_log_details(&state.db,&claims.sub).await?;
++        for log in &mut logs {redact_request_log_for_user(log);}
++    }
++    let (stats, mut meta) = crate::report_guard::run(&state, crate::report_guard::Lane::Heavy, key, bucket, |tx| async {
++        if let Some((w, _)) = bucket {
++            let (tx, snapshot) = crate::rollup::Snapshot::load(tx, w, &bounds).await?;
++            Ok((tx, crate::report_guard::Report::Rollup(snapshot)))
+         } else {
+-            let (total_res, logs_res, stats) = tokio::join!(
+-                fetch_logs_count(&state.db, &where_clause, &binds),
+-                fetch_logs_list_rows(&db, &data_sql, &binds_data),
+-                fetch_logs_stats(&state.db, &stats_where_owned, &stats_binds_owned),
+-            );
+-            let (total_cost, success_count, fail_count, total_gift_cost) = stats;
+-            (
+-                total_res?,
+-                logs_res?,
+-                total_cost,
+-                success_count,
+-                fail_count,
+-                total_gift_cost,
+-            )
+-        };
+-
+-    let mut allow_details = true;
+-    if claims.role != "admin" {
+-        allow_details = user_allow_view_log_details(&state.db, &claims.sub).await?;
+-        for log in &mut logs {
+-            redact_request_log_for_user(log);
++            let (tx, data) = guarded_stats(&state.db, tx, &where_clause, &binds, stats_owned.as_ref()).await?;
++            Ok((tx, crate::report_guard::Report::Raw(data)))
+         }
+-    }
+-
+-    let total_system_cost = total_cost - total_gift_cost;
+-
+-    Ok(Json(LogListResponse {
+-        data: logs,
+-        total,
+-        allow_details,
+-        total_cost,
+-        success_count,
+-        fail_count,
+-        total_system_cost: Some(total_system_cost),
+-        total_gift_cost: Some(total_gift_cost),
+-    }))
++    }).await;
++    let rich=crate::report_guard::wants_meta(&headers);
++    let mut result=if let Some(data)=stats {
++        let (total,total_cost,success_count,fail_count,gift):(i64,f64,i64,i64,f64)=serde_json::from_value(data)?;
++        let lower=if logs.is_empty(){0}else{lower_bound};
++        if total<lower {meta["exact_total"]=false.into();}
++        serde_json::to_value(LogListResponse{data:logs,total:total.max(lower),allow_details,total_cost,success_count,fail_count,
++            total_system_cost:Some(total_cost-gift),total_gift_cost:Some(gift)})?
++    } else if rich {
++        serde_json::json!({"data":logs,"total":lower_bound,"allow_details":allow_details,
++            "total_cost":null,"success_count":null,"fail_count":null,"total_system_cost":null,"total_gift_cost":null})
++    } else {return Err(crate::report_guard::busy())};
++    let when=meta["as_of"].as_str().unwrap_or("unavailable").to_owned();
++    if rich {result["_stats_meta"]=meta;}
++    Ok(([("x-stats-as-of",when.as_str()),("cache-control","private, no-store")],Json(result)).into_response())
+ }
+ 
+ /// 按需拉取单条日志的请求/响应大字段（列表接口已剥离）
+--- a/backend/src/api/mod.rs
++++ b/backend/src/api/mod.rs
+@@ -44,6 +44,20 @@ pub mod users;
+ pub mod user_discount_schedules;
+ pub mod user_models;
+ 
++pub fn report_router(state: Arc<AppState>) -> Router {
++    let admin = Router::new()
++        .route("/api/v1/users/consumption/stats_batch", post(users::get_consumption_stats_batch))
++        .route_layer(axum_middleware::from_fn(admin_middleware));
++    Router::new()
++        .route("/api/v1/logs", get(logs::list_logs))
++        .merge(admin)
++        .route_layer(axum_middleware::from_fn_with_state(state.clone(), auth_middleware))
++        .route("/api/health", get(|| async { "OK" }))
++        .with_state(state)
++        .layer(tower_http::cors::CorsLayer::new().allow_headers(tower_http::cors::Any).allow_methods(tower_http::cors::Any))
++        .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
++}
++
+ pub fn build_router(state: Arc<AppState>) -> Router {
+     // 1. Management APIs (Admin/User UI)
+     let mut admin_routes: Router<Arc<AppState>> = Router::new()
+--- a/backend/src/api/users.rs
++++ b/backend/src/api/users.rs
+@@ -1101,18 +1101,10 @@ struct ConsumptionStatsBatchRawRow {
+ /// 历史天走 usage_daily_stats，今日及碎片段走 logs，与财务/明细口径一致。
+ pub async fn query_consumption_stats_batch(
+     state: &AppState,
++    mut tx:crate::report_guard::Tx,
++    slices: crate::api::date_helper::QueryTimeSlice,
+     user_ids: &[String],
+-    start_date: Option<&str>,
+-    end_date: Option<&str>,
+-) -> AppResult<HashMap<String, ConsumptionStatsBatchItem>> {
+-    if user_ids.is_empty() {
+-        return Ok(HashMap::new());
+-    }
+-
+-    let site_tz = crate::relay::relay_settings::get_cached_site_timezone(&state.db).await;
+-    let tz: chrono_tz::Tz = site_tz.parse().unwrap_or(chrono_tz::Asia::Shanghai);
+-    let slices =
+-        crate::api::date_helper::calculate_query_slices(start_date, end_date, tz);
++) -> Result<(crate::report_guard::Tx,serde_json::Value),sqlx::Error> {
+ 
+     let placeholders = user_ids
+         .iter()
+@@ -1147,7 +1139,7 @@ pub async fn query_consumption_stats_batch(
+         query = query
+             .bind(slices.hist_start_date)
+             .bind(slices.hist_end_date);
+-        let rows = query.fetch_all(&state.db.pool).await?;
++        let rows = query.fetch_all(&mut *tx).await?;
+         for row in rows {
+             merge_row(&mut result, row);
+         }
+@@ -1170,26 +1162,48 @@ pub async fn query_consumption_stats_batch(
+             query = query.bind(id);
+         }
+         query = query.bind(&r_slice.start).bind(&r_slice.end);
+-        let rows = query.fetch_all(&state.db.pool).await?;
++        let rows = query.fetch_all(&mut *tx).await?;
+         for row in rows {
+             merge_row(&mut result, row);
+         }
+     }
+ 
+-    Ok(result)
++    Ok((tx,serde_json::json!(result)))
+ }
+ 
+ /// 管理后台：批量查询用户消费合计。
+ pub async fn get_consumption_stats_batch(
+-    State(state): State<Arc<AppState>>,
+-    Json(req): Json<ConsumptionStatsBatchRequest>,
+-) -> AppResult<Json<HashMap<String, ConsumptionStatsBatchItem>>> {
+-    let result = query_consumption_stats_batch(
+-        &state,
+-        &req.user_ids,
+-        req.start_date.as_deref(),
+-        req.end_date.as_deref(),
+-    )
+-    .await?;
+-    Ok(Json(result))
++    State(state):State<Arc<AppState>>,
++    axum::Extension(claims):axum::Extension<auth::Claims>,
++    headers:axum::http::HeaderMap,
++    Json(mut req):Json<ConsumptionStatsBatchRequest>,
++)->AppResult<axum::response::Response>{
++    use axum::response::IntoResponse;
++    req.user_ids.sort();
++    req.user_ids.dedup();
++    if req.user_ids.len()>2000 || req.user_ids.iter().any(|v|v.len()>128||v=="_stats_meta"){
++        return Err(AppError::BadRequest("用户批次过大或无效".into()));
++    }
++    if req.user_ids.is_empty(){return Ok(Json(serde_json::json!({})).into_response());}
++    let zone=crate::relay::relay_settings::get_cached_site_timezone(&state.db).await;
++    let tz=zone.parse().unwrap_or(chrono_tz::Asia::Shanghai);
++    let key=crate::report_guard::key(("batch",&claims.sub,&claims.role,&req.user_ids,&req.start_date,&req.end_date,zone.as_ref(),chrono::Utc::now().with_timezone(&tz).date_naive()))?;
++    // Classify the same slices that are executed, including across midnight.
++    let slices = crate::api::date_helper::calculate_query_slices(
++        req.start_date.as_deref(), req.end_date.as_deref(), tz);
++    let lane = if slices.has_history_days && slices.realtime_slices().is_empty() {
++        crate::report_guard::Lane::Light
++    } else {
++        crate::report_guard::Lane::Heavy
++    };
++    let (data,meta)=crate::report_guard::run(&state, lane, key, None, |tx| async {
++        let (tx, data) = query_consumption_stats_batch(&state, tx, slices, &req.user_ids).await?;
++        Ok((tx, crate::report_guard::Report::Raw(data)))
++    }).await;
++    let rich=crate::report_guard::wants_meta(&headers);
++    if data.is_none() && !rich{return Err(crate::report_guard::busy())}
++    let mut result=data.unwrap_or_else(||serde_json::json!({}));
++    let when=meta["as_of"].as_str().unwrap_or("unavailable").to_owned();
++    if rich{result["_stats_meta"]=meta;}
++    Ok(([("x-stats-as-of",when.as_str()),("cache-control","private, no-store")],Json(result)).into_response())
+ }
+--- a/backend/src/error.rs
++++ b/backend/src/error.rs
+@@ -36,6 +36,9 @@ pub enum AppError {
+     #[error("Rate limited: {0}")]
+     TooManyRequests(String),
+ 
++    #[error("Service unavailable: {0}")]
++    ServiceUnavailable(String),
++
+     #[error("Upstream error: {0}")]
+     UpstreamError(String),
+ 
+@@ -71,6 +74,7 @@ impl AppError {
+             Self::BadRequest(_) => 400,
+             Self::Conflict(_) => 409,
+             Self::TooManyRequests(_) => 429,
++            Self::ServiceUnavailable(_) => 503,
+             Self::UpstreamError(_) | Self::Reqwest(_) => 502,
+             _ => 500,
+         }
+@@ -94,6 +98,7 @@ impl IntoResponse for AppError {
+             AppError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg, None, false),
+             AppError::Conflict(msg) => (StatusCode::CONFLICT, msg, None, false),
+             AppError::TooManyRequests(msg) => (StatusCode::TOO_MANY_REQUESTS, msg, None, false),
++            AppError::ServiceUnavailable(msg) => (StatusCode::SERVICE_UNAVAILABLE, msg, None, false),
+             AppError::UpstreamError(msg) => (StatusCode::BAD_GATEWAY, msg, None, true),
+             AppError::UpstreamHttpError(status, msg, headers) => {
+                 let status_code = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
 --- a/backend/src/main.rs
 +++ b/backend/src/main.rs
-@@ -31,6 +31,8 @@
-
+@@ -31,6 +31,8 @@ pub struct DashboardCacheEntry {
+ 
  pub struct AppState {
      pub db: Database,
 +    pub light_reports: sqlx::PgPool,
@@ -9,10 +650,10 @@
      pub config: AppConfig,
      pub http_client: reqwest::Client,
      pub rate_limiter: middleware::rate_limit::GlobalRateLimiter,
-@@ -59,68 +61,46 @@
+@@ -59,68 +61,46 @@ pub struct AppState {
      pub user_limits: relay::user_limits::UserLimitsCache,
  }
-
+ 
 +mod report_guard;
 +mod rollup;
 +
@@ -112,7 +753,7 @@
          config: config_data.clone(),
          http_client: services::http_client::build_outbound_client(),
          rate_limiter: middleware::rate_limit::GlobalRateLimiter::new(),
-@@ -141,245 +121,9 @@
+@@ -141,245 +121,9 @@ async fn main() -> anyhow::Result<()> {
          billing_ingress,
          user_limits: relay::user_limits::UserLimitsCache::new(),
      });
@@ -360,17 +1001,31 @@
 +    axum::serve(listener,app).with_graceful_shutdown(wait_for_shutdown_signal()).await?;
      Ok(())
  }
-
+ 
 --- a/backend/src/models/log.rs
 +++ b/backend/src/models/log.rs
-@@ -155,6 +155,7 @@
-
+@@ -155,6 +155,7 @@ pub struct RequestLog {
+ 
  #[derive(Debug, Deserialize, Clone)]
  pub struct LogQuery {
 +    pub wallet_summary: Option<u8>,
      pub page: Option<i64>,
      pub per_page: Option<i64>,
      pub user_id: Option<String>,
+--- a/backend/src/relay/billing_pipeline.rs
++++ b/backend/src/relay/billing_pipeline.rs
+@@ -50,6 +50,10 @@ pub struct BillingIngress {
+ }
+ 
+ impl BillingIngress {
++    pub(crate) fn disabled() -> Self {
++        let (tx, _rx) = mpsc::channel(1);
++        Self { tx, closed: Arc::new(AtomicBool::new(true)) }
++    }
+     pub fn try_enqueue(&self, event: ConsumeEvent) -> bool {
+         if self.closed.load(Ordering::Acquire) {
+             return false;
+new file mode 100644
 --- /dev/null
 +++ b/backend/src/report_guard.rs
 @@ -0,0 +1,145 @@
@@ -519,6 +1174,7 @@
 +    (Some(result), json!({"state":if leader {"fresh"} else {"cached"},
 +        "as_of":sample.as_of,"exact_total":true,"source":source}))
 +}
+new file mode 100644
 --- /dev/null
 +++ b/backend/src/rollup.rs
 @@ -0,0 +1,138 @@
@@ -660,442 +1316,3 @@
 +        (json!([total.n, total.cost, total.success, total.fail, total.gift]), grain)
 +    }
 +}
---- a/backend/src/api/mod.rs
-+++ b/backend/src/api/mod.rs
-@@ -43,6 +43,20 @@
- pub mod users;
- pub mod user_discount_schedules;
- pub mod user_models;
-+
-+pub fn report_router(state: Arc<AppState>) -> Router {
-+    let admin = Router::new()
-+        .route("/api/v1/users/consumption/stats_batch", post(users::get_consumption_stats_batch))
-+        .route_layer(axum_middleware::from_fn(admin_middleware));
-+    Router::new()
-+        .route("/api/v1/logs", get(logs::list_logs))
-+        .merge(admin)
-+        .route_layer(axum_middleware::from_fn_with_state(state.clone(), auth_middleware))
-+        .route("/api/health", get(|| async { "OK" }))
-+        .with_state(state)
-+        .layer(tower_http::cors::CorsLayer::new().allow_headers(tower_http::cors::Any).allow_methods(tower_http::cors::Any))
-+        .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
-+}
-
- pub fn build_router(state: Arc<AppState>) -> Router {
-     // 1. Management APIs (Admin/User UI)
---- a/backend/src/api/logs.rs
-+++ b/backend/src/api/logs.rs
-@@ -337,43 +337,31 @@
- ) -> Result<i64, sqlx::Error> {
-     let sql = db.format_query(&format!("SELECT COUNT(*) FROM logs l{}", where_clause));
-     let mut q = sqlx::query_scalar::<_, i64>(&sql);
--    for v in binds {
--        q = q.bind(v);
--    }
--    q.fetch_one(&db.pool).await
--}
--
--/// COUNT + 汇总一次扫描（条件相同时替代并行两次全表聚合）
--async fn fetch_logs_count_and_stats(
--    db: &crate::db::Database,
--    where_clause: &str,
--    binds: &[String],
--) -> Result<(i64, f64, i64, i64, f64), sqlx::Error> {
--    let sql = db.format_query(&format!(
--        "SELECT COUNT(*)::bigint, \
--         COALESCE(SUM(l.cost), 0.0), \
--         COUNT(CASE WHEN l.status_code >= 200 AND l.status_code < 400 THEN 1 END), \
--         COUNT(CASE WHEN l.status_code >= 400 OR l.status_code < 200 THEN 1 END), \
--         COALESCE(SUM(l.pre_deduct_gift), 0.0) \
--         FROM logs l{}",
--        where_clause
--    ));
--    let mut q = sqlx::query_as::<_, (i64, f64, i64, i64, f64)>(&sql);
-     for v in binds {
-         q = q.bind(v);
-     }
-     q.fetch_one(&db.pool).await
- }
-
--async fn fetch_logs_stats(
--    db: &crate::db::Database,
--    where_clause: &str,
--    binds: &[String],
--) -> (f64, i64, i64, f64) {
--    match fetch_logs_count_and_stats(db, where_clause, binds).await {
--        Ok((_, cost, ok, fail, gift)) => (cost, ok, fail, gift),
--        Err(_) => (0.0, 0, 0, 0.0),
-+// One read-only transaction for both facts; no competing COUNT scan.
-+async fn guarded_stats(db:&crate::db::Database,mut tx:crate::report_guard::Tx,
-+    clause:&str,binds:&[String],extra:Option<&(String,Vec<String>)>)
-+    -> Result<(crate::report_guard::Tx,serde_json::Value),sqlx::Error>{
-+    let (where_clause,args)=extra.map_or((clause,binds),|(c,a)|(c.as_str(),a.as_slice()));
-+    let sql=db.format_query(&format!("SELECT COUNT(*)::bigint, COALESCE(SUM(l.cost),0.0),
-+        COUNT(CASE WHEN l.status_code>=200 AND l.status_code<400 THEN 1 END),
-+        COUNT(CASE WHEN l.status_code>=400 OR l.status_code<200 THEN 1 END),
-+        COALESCE(SUM(l.pre_deduct_gift),0.0) FROM logs l{where_clause}"));
-+    let mut q=sqlx::query_as::<_,(i64,f64,i64,i64,f64)>(&sql);
-+    for v in args{q=q.bind(v);}
-+    let (mut n,cost,ok,fail,gift)=q.fetch_one(&mut *tx).await?;
-+    if extra.is_some(){
-+        let sql=db.format_query(&format!("SELECT COUNT(*) FROM logs l{clause}"));
-+        let mut q=sqlx::query_scalar::<_,i64>(&sql);
-+        for v in binds {q=q.bind(v);}
-+        n=q.fetch_one(&mut *tx).await?;
-     }
-+    Ok((tx,serde_json::json!([n,cost,ok,fail,gift])))
- }
-
- async fn fetch_logs_list_rows(
-@@ -435,19 +423,86 @@
-     Ok(false)
- }
-
-+// Accept only full archive days. Use the list's already-normalized bounds
-+// (exclusive end) and the archive timezone, not the browser's calendar labels.
-+fn wallet_dates(bounds: &[String], zone: chrono_tz::Tz)
-+    -> Option<(chrono::NaiveDate, chrono::NaiveDate)>
-+{
-+    let midnight = |s: &str| {
-+        let local = chrono::DateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.3f%:z")
-+            .ok()?.with_timezone(&zone);
-+        (local.time() == chrono::NaiveTime::MIN).then_some(local.date_naive())
-+    };
-+    let start = midnight(bounds.get(1)?)?;
-+    let end = midnight(bounds.get(2)?)?;
-+    (start < end && end <= chrono::Utc::now().with_timezone(&zone).date_naive())
-+        .then_some((start, end))
-+}
-+
-+async fn wallet_days(state: &AppState, claims: &auth::Claims, user: &str,
-+    days: (chrono::NaiveDate, chrono::NaiveDate), headers: &axum::http::HeaderMap)
-+    -> AppResult<Response>
-+{
-+    use crate::report_guard::{self, Lane, Report};
-+    let (start, end) = days;
-+    let key = report_guard::key(("wallet-day-v4", &claims.sub, &claims.role, user, start, end))?;
-+    let (summary, meta) = report_guard::run(state, Lane::Light, key, None, |mut tx| async move {
-+        // One snapshot: guard against a missing site-wide archive day. No rows
-+        // for an individual user on an archived day is a legitimate zero.
-+        let (covered, cost, gift) = sqlx::query_as::<_, (i64, f64, f64)>(
-+            "SELECT COUNT(DISTINCT stat_date),
-+                    COALESCE(SUM(total_cost) FILTER (WHERE user_id=$1), 0.0),
-+                    COALESCE(SUM(total_pre_deduct_gift) FILTER (WHERE user_id=$1), 0.0)
-+             FROM usage_daily_stats WHERE stat_date >= $2 AND stat_date < $3"
-+        ).bind(user).bind(start).bind(end).fetch_one(&mut *tx).await?;
-+        if covered != (end - start).num_days() {
-+            tracing::warn!(%start, %end, covered, "wallet archive incomplete");
-+            return Err(sqlx::Error::RowNotFound);
-+        }
-+        Ok((tx, Report::Wallet(serde_json::json!({
-+            "data": [], "total_cost": cost, "total_gift_cost": gift, "total_system_cost": cost - gift
-+        }))))
-+    }).await;
-+    let rich = report_guard::wants_meta(headers);
-+    let mut result = match summary {
-+        Some(data) => data,
-+        None if rich => serde_json::json!({
-+            "data": [], "total_cost": null, "total_gift_cost": null, "total_system_cost": null
-+        }),
-+        None => return Err(report_guard::busy()),
-+    };
-+    let when = meta["as_of"].as_str().unwrap_or("unavailable").to_owned();
-+    if rich { result["_stats_meta"] = meta; }
-+    Ok(([("x-stats-as-of", when.as_str()), ("cache-control", "private, no-store")],
-+        Json(result)).into_response())
-+}
-+
- pub async fn list_logs(
-     State(state): State<Arc<AppState>>,
-     Extension(claims): Extension<auth::Claims>,
-+    headers:axum::http::HeaderMap,
-     Query(query): Query<LogQuery>,
--) -> AppResult<Json<LogListResponse>> {
-+) -> AppResult<Response> {
-     let page = query.page.unwrap_or(1).max(1);
--    let per_page = query.per_page.unwrap_or(20).min(100);
--    let offset = (page - 1) * per_page;
-+    let per_page = query.per_page.unwrap_or(20).clamp(1,100);
-+    let offset = (page-1).checked_mul(per_page).ok_or_else(|| AppError::BadRequest("页码超出范围".into()))?;
-
-     let mut q = query.clone();
-     let allowed_target_user = resolve_log_query_scope(&state.db, &claims, &mut q).await?;
-
-     let (where_clause, binds) = build_log_where(&claims, &q, allowed_target_user);
-+
-+    if q.wallet_summary == Some(1) && claims.role == "admin" && allowed_target_user
-+        && q.per_page == Some(1) && page == 1 && q.token_id.is_none()
-+        && binds.len() == 3 && binds[0] != "NOT_FOUND_USER"
-+        && where_clause == " WHERE 1=1 AND l.user_id = ? AND l.created_at >= ?::timestamptz AND l.created_at < ?::timestamptz"
-+    {
-+        let zone = crate::relay::relay_settings::get_cached_site_timezone(&state.db).await;
-+        let tz = zone.parse().unwrap_or(chrono_tz::Asia::Shanghai);
-+        if let Some(days) = wallet_dates(&binds, tz) {
-+            return wallet_days(&state, &claims, &binds[0], days, &headers).await;
-+        }
-+    }
-
-     // 无 start_date 时汇总默认近 30 天，避免全历史扫描
-     let stats_owned = if query.start_date.is_none() {
-@@ -455,76 +510,57 @@
-     } else {
-         None
-     };
--    let (stats_where, stats_binds) = match &stats_owned {
--        Some((w, b)) => (w.as_str(), b.as_slice()),
--        None => (where_clause.as_str(), binds.as_slice()),
-+    // Only the unfiltered administrator time series can use the cross-tab cube.
-+    // Check the complete resolved predicate (including conditions after action_type).
-+    let mut series = q.clone();
-+    series.action_type = None;
-+    let (time_clause, bounds) = build_log_where(&claims, &series, allowed_target_user);
-+    let scope = crate::report_guard::key(("admin-series-v3", &claims.sub, &claims.role, allowed_target_user))?;
-+    let bucket = if claims.role == "admin" && bounds.len() == 2
-+        && time_clause == " WHERE 1=1 AND l.created_at >= ?::timestamptz AND l.created_at < ?::timestamptz"
-+    {
-+        crate::rollup::Window::new(scope, &bounds).zip(crate::rollup::category(q.action_type.as_deref()))
-+    } else { None };
-+    let key = if bucket.is_some() {
-+        crate::report_guard::key(("rollup", scope, &bounds))?
-+    } else {
-+        crate::report_guard::key(("logs",&claims.sub,&claims.role,allowed_target_user,&where_clause,&binds,&stats_owned))?
-     };
--
--    let data_sql = state.db.format_query(&deferred_join_page_sql(
--        LOGS_LIST_SELECT,
--        LOGS_LIST_JOINS,
--        &where_clause,
--        per_page,
--        offset,
--    ));
--    let binds_data = binds.clone();
--    let db = state.db.clone();
--    let stats_where_owned = stats_where.to_string();
--    let stats_binds_owned = stats_binds.to_vec();
--
--    // 有显式日期时 COUNT 与汇总 WHERE 相同 → 合并为一次扫描；无日期时汇总仍限近 30 天，与分页 total 分离
--    let (total, mut logs, total_cost, success_count, fail_count, total_gift_cost) =
--        if stats_owned.is_none() {
--            let (agg_res, logs_res) = tokio::join!(
--                fetch_logs_count_and_stats(&state.db, &where_clause, &binds),
--                fetch_logs_list_rows(&db, &data_sql, &binds_data),
--            );
--            let (total, total_cost, success_count, fail_count, total_gift_cost) = agg_res?;
--            (
--                total,
--                logs_res?,
--                total_cost,
--                success_count,
--                fail_count,
--                total_gift_cost,
--            )
-+    let sql=state.db.format_query(&deferred_join_page_sql(LOGS_LIST_SELECT,LOGS_LIST_JOINS,&where_clause,per_page+1,offset));
-+    let mut logs = fetch_logs_list_rows(&state.db, &sql, &binds).await.map_err(|err| {
-+        tracing::warn!(sqlstate = ?err.as_database_error().and_then(|e| e.code()), "log list query failed");
-+        AppError::ServiceUnavailable("日志列表暂时无法加载，请稍后重试。".into())
-+    })?;
-+    let lower_bound=offset.saturating_add(logs.len() as i64);
-+    logs.truncate(per_page as usize);
-+    let mut allow_details=true;
-+    if claims.role!="admin" {
-+        allow_details=user_allow_view_log_details(&state.db,&claims.sub).await?;
-+        for log in &mut logs {redact_request_log_for_user(log);}
-+    }
-+    let (stats, mut meta) = crate::report_guard::run(&state, crate::report_guard::Lane::Heavy, key, bucket, |tx| async {
-+        if let Some((w, _)) = bucket {
-+            let (tx, snapshot) = crate::rollup::Snapshot::load(tx, w, &bounds).await?;
-+            Ok((tx, crate::report_guard::Report::Rollup(snapshot)))
-         } else {
--            let (total_res, logs_res, stats) = tokio::join!(
--                fetch_logs_count(&state.db, &where_clause, &binds),
--                fetch_logs_list_rows(&db, &data_sql, &binds_data),
--                fetch_logs_stats(&state.db, &stats_where_owned, &stats_binds_owned),
--            );
--            let (total_cost, success_count, fail_count, total_gift_cost) = stats;
--            (
--                total_res?,
--                logs_res?,
--                total_cost,
--                success_count,
--                fail_count,
--                total_gift_cost,
--            )
--        };
--
--    let mut allow_details = true;
--    if claims.role != "admin" {
--        allow_details = user_allow_view_log_details(&state.db, &claims.sub).await?;
--        for log in &mut logs {
--            redact_request_log_for_user(log);
-+            let (tx, data) = guarded_stats(&state.db, tx, &where_clause, &binds, stats_owned.as_ref()).await?;
-+            Ok((tx, crate::report_guard::Report::Raw(data)))
-         }
--    }
--
--    let total_system_cost = total_cost - total_gift_cost;
--
--    Ok(Json(LogListResponse {
--        data: logs,
--        total,
--        allow_details,
--        total_cost,
--        success_count,
--        fail_count,
--        total_system_cost: Some(total_system_cost),
--        total_gift_cost: Some(total_gift_cost),
--    }))
-+    }).await;
-+    let rich=crate::report_guard::wants_meta(&headers);
-+    let mut result=if let Some(data)=stats {
-+        let (total,total_cost,success_count,fail_count,gift):(i64,f64,i64,i64,f64)=serde_json::from_value(data)?;
-+        let lower=if logs.is_empty(){0}else{lower_bound};
-+        if total<lower {meta["exact_total"]=false.into();}
-+        serde_json::to_value(LogListResponse{data:logs,total:total.max(lower),allow_details,total_cost,success_count,fail_count,
-+            total_system_cost:Some(total_cost-gift),total_gift_cost:Some(gift)})?
-+    } else if rich {
-+        serde_json::json!({"data":logs,"total":lower_bound,"allow_details":allow_details,
-+            "total_cost":null,"success_count":null,"fail_count":null,"total_system_cost":null,"total_gift_cost":null})
-+    } else {return Err(crate::report_guard::busy())};
-+    let when=meta["as_of"].as_str().unwrap_or("unavailable").to_owned();
-+    if rich {result["_stats_meta"]=meta;}
-+    Ok(([("x-stats-as-of",when.as_str()),("cache-control","private, no-store")],Json(result)).into_response())
- }
-
- /// 按需拉取单条日志的请求/响应大字段（列表接口已剥离）
---- a/backend/src/api/users.rs
-+++ b/backend/src/api/users.rs
-@@ -1101,19 +1101,11 @@
- /// 历史天走 usage_daily_stats，今日及碎片段走 logs，与财务/明细口径一致。
- pub async fn query_consumption_stats_batch(
-     state: &AppState,
-+    mut tx:crate::report_guard::Tx,
-+    slices: crate::api::date_helper::QueryTimeSlice,
-     user_ids: &[String],
--    start_date: Option<&str>,
--    end_date: Option<&str>,
--) -> AppResult<HashMap<String, ConsumptionStatsBatchItem>> {
--    if user_ids.is_empty() {
--        return Ok(HashMap::new());
--    }
-+) -> Result<(crate::report_guard::Tx,serde_json::Value),sqlx::Error> {
-
--    let site_tz = crate::relay::relay_settings::get_cached_site_timezone(&state.db).await;
--    let tz: chrono_tz::Tz = site_tz.parse().unwrap_or(chrono_tz::Asia::Shanghai);
--    let slices =
--        crate::api::date_helper::calculate_query_slices(start_date, end_date, tz);
--
-     let placeholders = user_ids
-         .iter()
-         .map(|_| "?")
-@@ -1147,7 +1139,7 @@
-         query = query
-             .bind(slices.hist_start_date)
-             .bind(slices.hist_end_date);
--        let rows = query.fetch_all(&state.db.pool).await?;
-+        let rows = query.fetch_all(&mut *tx).await?;
-         for row in rows {
-             merge_row(&mut result, row);
-         }
-@@ -1170,26 +1162,48 @@
-             query = query.bind(id);
-         }
-         query = query.bind(&r_slice.start).bind(&r_slice.end);
--        let rows = query.fetch_all(&state.db.pool).await?;
-+        let rows = query.fetch_all(&mut *tx).await?;
-         for row in rows {
-             merge_row(&mut result, row);
-         }
-     }
-
--    Ok(result)
-+    Ok((tx,serde_json::json!(result)))
- }
-
- /// 管理后台：批量查询用户消费合计。
- pub async fn get_consumption_stats_batch(
--    State(state): State<Arc<AppState>>,
--    Json(req): Json<ConsumptionStatsBatchRequest>,
--) -> AppResult<Json<HashMap<String, ConsumptionStatsBatchItem>>> {
--    let result = query_consumption_stats_batch(
--        &state,
--        &req.user_ids,
--        req.start_date.as_deref(),
--        req.end_date.as_deref(),
--    )
--    .await?;
--    Ok(Json(result))
-+    State(state):State<Arc<AppState>>,
-+    axum::Extension(claims):axum::Extension<auth::Claims>,
-+    headers:axum::http::HeaderMap,
-+    Json(mut req):Json<ConsumptionStatsBatchRequest>,
-+)->AppResult<axum::response::Response>{
-+    use axum::response::IntoResponse;
-+    req.user_ids.sort();
-+    req.user_ids.dedup();
-+    if req.user_ids.len()>2000 || req.user_ids.iter().any(|v|v.len()>128||v=="_stats_meta"){
-+        return Err(AppError::BadRequest("用户批次过大或无效".into()));
-+    }
-+    if req.user_ids.is_empty(){return Ok(Json(serde_json::json!({})).into_response());}
-+    let zone=crate::relay::relay_settings::get_cached_site_timezone(&state.db).await;
-+    let tz=zone.parse().unwrap_or(chrono_tz::Asia::Shanghai);
-+    let key=crate::report_guard::key(("batch",&claims.sub,&claims.role,&req.user_ids,&req.start_date,&req.end_date,zone.as_ref(),chrono::Utc::now().with_timezone(&tz).date_naive()))?;
-+    // Classify the same slices that are executed, including across midnight.
-+    let slices = crate::api::date_helper::calculate_query_slices(
-+        req.start_date.as_deref(), req.end_date.as_deref(), tz);
-+    let lane = if slices.has_history_days && slices.realtime_slices().is_empty() {
-+        crate::report_guard::Lane::Light
-+    } else {
-+        crate::report_guard::Lane::Heavy
-+    };
-+    let (data,meta)=crate::report_guard::run(&state, lane, key, None, |tx| async {
-+        let (tx, data) = query_consumption_stats_batch(&state, tx, slices, &req.user_ids).await?;
-+        Ok((tx, crate::report_guard::Report::Raw(data)))
-+    }).await;
-+    let rich=crate::report_guard::wants_meta(&headers);
-+    if data.is_none() && !rich{return Err(crate::report_guard::busy())}
-+    let mut result=data.unwrap_or_else(||serde_json::json!({}));
-+    let when=meta["as_of"].as_str().unwrap_or("unavailable").to_owned();
-+    if rich{result["_stats_meta"]=meta;}
-+    Ok(([("x-stats-as-of",when.as_str()),("cache-control","private, no-store")],Json(result)).into_response())
- }
---- a/backend/src/relay/billing_pipeline.rs
-+++ b/backend/src/relay/billing_pipeline.rs
-@@ -50,6 +50,10 @@
- }
-
- impl BillingIngress {
-+    pub(crate) fn disabled() -> Self {
-+        let (tx, _rx) = mpsc::channel(1);
-+        Self { tx, closed: Arc::new(AtomicBool::new(true)) }
-+    }
-     pub fn try_enqueue(&self, event: ConsumeEvent) -> bool {
-         if self.closed.load(Ordering::Acquire) {
-             return false;
---- a/backend/src/error.rs
-+++ b/backend/src/error.rs
-@@ -36,6 +36,9 @@
-     #[error("Rate limited: {0}")]
-     TooManyRequests(String),
-
-+    #[error("Service unavailable: {0}")]
-+    ServiceUnavailable(String),
-+
-     #[error("Upstream error: {0}")]
-     UpstreamError(String),
-
-@@ -71,6 +74,7 @@
-             Self::BadRequest(_) => 400,
-             Self::Conflict(_) => 409,
-             Self::TooManyRequests(_) => 429,
-+            Self::ServiceUnavailable(_) => 503,
-             Self::UpstreamError(_) | Self::Reqwest(_) => 502,
-             _ => 500,
-         }
-@@ -94,6 +98,7 @@
-             AppError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg, None, false),
-             AppError::Conflict(msg) => (StatusCode::CONFLICT, msg, None, false),
-             AppError::TooManyRequests(msg) => (StatusCode::TOO_MANY_REQUESTS, msg, None, false),
-+            AppError::ServiceUnavailable(msg) => (StatusCode::SERVICE_UNAVAILABLE, msg, None, false),
-             AppError::UpstreamError(msg) => (StatusCode::BAD_GATEWAY, msg, None, true),
-             AppError::UpstreamHttpError(status, msg, headers) => {
-                 let status_code = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
