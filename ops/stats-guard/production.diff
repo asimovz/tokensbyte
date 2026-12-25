@@ -493,6 +493,17 @@
  }
  
  /// 按需拉取单条日志的请求/响应大字段（列表接口已剥离）
+@@ -653,7 +758,9 @@
+     let is_admin = claims.role == "admin";
+ 
+     let mut q = query.clone();
+     let allowed_target_user = resolve_log_query_scope(&state.db, &claims, &mut q).await?;
++    let group_user_ids = resolve_user_group_filter(&state.db, q.user_group.as_deref()).await?;
+ 
+-    let (where_clause, binds) = build_log_where(&claims, &q, allowed_target_user);
++    let (where_clause, binds) =
++        build_log_where(&claims, &q, allowed_target_user, group_user_ids.as_deref());
+     let total = fetch_logs_count(&state.db, &where_clause, &binds).await?;
 --- a/backend/src/api/mod.rs
 +++ b/backend/src/api/mod.rs
 @@ -44,6 +44,20 @@ pub mod users;
