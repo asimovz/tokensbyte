@@ -190,17 +190,22 @@ async fn main() -> anyhow::Result<()> {
         },
     ));
 
-    // 每 5 分钟单轮清理超过 30 分钟的 pending；由 advisory lock 选出唯一执行节点。
-    // 启动恢复仍由 PENDING_LOG_RECOVERY_MODE 门控，不在这里执行。
-    bg_handles.push(spawn_cron_task(
-        state.clone(),
-        shutdown_rx.clone(),
-        300,
-        "OrphanLogsCleanup",
-        |s| async move {
-            relay::proxy::cleanup_orphan_pending_logs(&s).await;
-        },
-    ));
+    // 孤儿清理默认关闭，不再每 5 分钟自动扫描；仅当 ORPHAN_AUTO_CLEANUP=1/true/on 时启用自动轮询，
+    // 由 advisory lock 选出唯一执行节点。需要清理时把该环境变量置为真后重启即恢复。
+    // 启动恢复另由 PENDING_LOG_RECOVERY_MODE 门控，不在这里执行。
+    if pending_recovery_mode::orphan_auto_cleanup_enabled() {
+        bg_handles.push(spawn_cron_task(
+            state.clone(),
+            shutdown_rx.clone(),
+            300,
+            "OrphanLogsCleanup",
+            |s| async move {
+                relay::proxy::cleanup_orphan_pending_logs(&s).await;
+            },
+        ));
+    } else {
+        tracing::info!("[OrphanCleanup] 自动清理已关闭，需要时设置 ORPHAN_AUTO_CLEANUP 后重启");
+    }
 
     // 6. 每日维护（下一次 UTC 21:00 = 站点 05:00）：日志正文按 id 窗口三台分片清理，
     //    归档 / TOS 过期 / 火山素材保留清理由抢到协调者锁的一台执行

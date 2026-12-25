@@ -1,8 +1,9 @@
 //! The legacy startup recovery cannot distinguish a stale request from a live
 //! request owned by another replica, so it remains gated by this setting.
 //! `legacy_single_instance` is for isolated compatibility testing only.
-//! The scheduled age-only orphan sweep is separate and uses an advisory-lock
-//! leader; it is not controlled by this switch.
+//! The scheduled age-only orphan sweep is separate: it defaults to OFF and is
+//! opted into via `ORPHAN_AUTO_CLEANUP` (re-enable + restart when a sweep is
+//! wanted). There is no HTTP trigger; the sweep runs only from this cron.
 
 use std::ffi::OsStr;
 
@@ -32,6 +33,16 @@ impl PendingRecoveryMode {
     pub(crate) fn allows_legacy_sweeps(self) -> bool {
         self == Self::LegacySingleInstance
     }
+}
+
+/// Whether the 5-minute orphan cleanup cron runs automatically. Default OFF:
+/// the sweep only self-runs on an explicit opt-in (`ORPHAN_AUTO_CLEANUP` set to
+/// `1`/`true`/`on`). Manual admin triggering stays available regardless.
+pub(crate) fn orphan_auto_cleanup_enabled() -> bool {
+    matches!(
+        std::env::var_os("ORPHAN_AUTO_CLEANUP").as_deref(),
+        Some(v) if v == "1" || v == "true" || v == "on"
+    )
 }
 
 #[cfg(test)]
