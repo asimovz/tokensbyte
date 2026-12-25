@@ -622,7 +622,12 @@ pub fn extract_request_features(body: &Value) -> ExtractedFeatures {
         .and_then(|v| v.as_str())
         .map(|s| s.to_lowercase());
 
-    let resolution = extract_resolution(body);
+    let mut resolution = extract_resolution(body);
+    // 样片模式（draft:true）方舟强制输出 480p，用户传入的分辨率不生效；
+    // 计费快照按 480p 归档，避免按用户传的高档位（如 1080p）多收。
+    if body.get("draft").and_then(|v| v.as_bool()) == Some(true) {
+        resolution = Some("480p".to_string());
+    }
     if let Some(ii) = input_images {
         image_ref_count = Some(ii);
         if ii > 0 {
@@ -1594,6 +1599,59 @@ pub fn parse_pixel_resolution(size: &str) -> Option<String> {
     } else {
         "4k".to_string() // >2048 统一归为 4k
     })
+}
+
+#[cfg(test)]
+mod volcengine_draft_resolution_tests {
+    use super::*;
+
+    fn feat_res(body: serde_json::Value) -> Option<String> {
+        extract_request_features(&body).resolution
+    }
+
+    #[test]
+    fn draft_true_without_resolution_bills_480p() {
+        let body = serde_json::json!({
+            "model": "doubao-seedance-2-5",
+            "draft": true,
+            "duration": 5,
+            "content": [{"type": "text", "text": "a cat"}]
+        });
+        assert_eq!(feat_res(body), Some("480p".to_string()));
+    }
+
+    #[test]
+    fn draft_true_forces_480p_over_higher_request() {
+        let body = serde_json::json!({
+            "model": "doubao-seedance-2-5",
+            "draft": true,
+            "duration": 5,
+            "resolution": "1080p",
+            "content": [{"type": "text", "text": "a cat"}]
+        });
+        assert_eq!(feat_res(body), Some("480p".to_string()));
+    }
+
+    #[test]
+    fn draft_false_keeps_user_resolution() {
+        let body = serde_json::json!({
+            "model": "doubao-seedance-2-5",
+            "draft": false,
+            "duration": 5,
+            "resolution": "1080p"
+        });
+        assert_eq!(feat_res(body), Some("1080p".to_string()));
+    }
+
+    #[test]
+    fn missing_draft_field_keeps_resolution() {
+        let body = serde_json::json!({
+            "model": "doubao-seedance-2-5",
+            "duration": 5,
+            "resolution": "720p"
+        });
+        assert_eq!(feat_res(body), Some("720p".to_string()));
+    }
 }
 
 #[cfg(test)]

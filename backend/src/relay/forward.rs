@@ -935,8 +935,12 @@ pub async fn transform_request_body(
         // 参考火山引擎 Seedance 2.0 官方 API：https://www.volcengine.com/docs/82379/1520757
         "volcengine" => {
             let mut fwd = build_volcengine_content_body(model, body);
-            // resolution 归一化为小写（火山 API 接受 720p/1080p/480p 等小写格式）
-            if let Some(res) = fwd.get("resolution").and_then(|v| v.as_str()) {
+            // 样片模式（draft:true）上游强制锁 480p，用户传入的分辨率不会生效；
+            // 这里把发往上游的体也归一为 480p，使实际请求与方舟行为一致。
+            if body.get("draft").and_then(|v| v.as_bool()) == Some(true) {
+                fwd["resolution"] = serde_json::json!("480p");
+            } else if let Some(res) = fwd.get("resolution").and_then(|v| v.as_str()) {
+                // resolution 归一化为小写（火山 API 接受 720p/1080p/480p 等小写格式）
                 fwd["resolution"] = serde_json::json!(res.to_lowercase());
             } else {
                 fwd["resolution"] = serde_json::json!("720p");
