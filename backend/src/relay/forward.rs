@@ -2715,6 +2715,8 @@ fn build_volcengine_content_body(model: &str, body: &serde_json::Value) -> serde
 /// 火山方舟视频必填校验（官方契约 + 平台规则）：
 /// - 文生视频（无任何媒体项）提示词必填；有图/视频/音频时文本可省略
 /// - 时长必填：duration 必须显式传入（取值范围仍交由上游按模型校验）
+/// - 样片→正式（content 含 draft_task 引用项）：提示词/素材/时长均由上游自动复用样片，
+///   官方契约禁止再传，故两项必填校验整体豁免
 pub fn validate_volcengine_video_required_fields(
     resolved: &ResolvedForward,
     upstream_body: &serde_json::Value,
@@ -2723,6 +2725,21 @@ pub fn validate_volcengine_video_required_fields(
         return Ok(());
     }
     let content = upstream_body.get("content").and_then(|v| v.as_array());
+    // 样片→正式视频：content 含 type=="draft_task" 且 draft_task.id 非空的引用项。
+    // 此时提示词/参考素材/时长由上游自动复用样片取值，官方禁止再传，两项必填校验整体跳过。
+    let has_draft_task = content.is_some_and(|arr| {
+        arr.iter().any(|item| {
+            item.get("type").and_then(|v| v.as_str()) == Some("draft_task")
+                && item
+                    .get("draft_task")
+                    .and_then(|d| d.get("id"))
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| !s.trim().is_empty())
+        })
+    });
+    if has_draft_task {
+        return Ok(());
+    }
     let has_text = content.is_some_and(|arr| {
         arr.iter().any(|item| {
             item.get("type").and_then(|v| v.as_str()) == Some("text")
@@ -4815,6 +4832,60 @@ mod volcengine_video_required_tests {
             &json!({})
         )
         .is_ok());
+    }
+
+    #[test]
+    fn draft_task_reference_accepted_without_prompt_or_duration() {
+        // 样片→正式：content 仅含 draft_task 引用项，按官方契约不传 prompt/媒体/duration
+        let body = build_volcengine_content_body(
+            "doubao-seedance-2-5",
+            &json!({
+                "content": [{"type": "draft_task", "draft_task": {"id": "task_u3kP9Ewf"}}],
+                "resolution": "4k",
+                "watermark": false
+            }),
+        );
+        // 引用项原样保留，且构建器不注入默认 duration
+        assert_eq!(body["content"][0]["type"], json!("draft_task"));
+        assert_eq!(body["content"][0]["draft_task"]["id"], json!("task_u3kP9Ewf"));
+        assert!(body.get("duration").is_none());
+        assert!(validate_volcengine_video_required_fields(&volcengine(), &body).is_ok());
+    }
+
+    #[test]
+    fn draft_task_empty_id_is_rejected() {
+        // id 为空串不是有效引用，仍按文生视频缺提示词拦截
+        let body = build_volcengine_content_body(
+            "m",
+            &json!({"content": [{"type": "draft_task", "draft_task": {"id": "  "}}]}),
+        );
+        let err = validate_volcengine_video_required_fields(&volcengine(), &body).unwrap_err();
+        assert!(err.to_string().contains("提示词必填"));
+    }
+
+    #[test]
+    fn draft_task_missing_id_is_rejected() {
+        let body = build_volcengine_content_body(
+            "m",
+            &json!({"content": [{"type": "draft_task", "draft_task": {}}]}),
+        );
+        let err = validate_volcengine_video_required_fields(&volcengine(), &body).unwrap_err();
+        assert!(err.to_string().contains("提示词必填"));
+    }
+
+    #[test]
+    fn fresh_text_to_video_still_requires_prompt_and_duration() {
+        // 无 draft_task 的普通文生视频：两项必填校验维持原样
+        let no_prompt = build_volcengine_content_body("m", &json!({"duration": 5}));
+        assert!(validate_volcengine_video_required_fields(&volcengine(), &no_prompt)
+            .unwrap_err()
+            .to_string()
+            .contains("提示词必填"));
+        let no_duration = build_volcengine_content_body("m", &json!({"prompt": "a cat"}));
+        assert!(validate_volcengine_video_required_fields(&volcengine(), &no_duration)
+            .unwrap_err()
+            .to_string()
+            .contains("时长必填"));
     }
 }
 
