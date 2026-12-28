@@ -1357,9 +1357,12 @@ fn rhoc_obj_has_output(v: &Value) -> Option<bool> {
         }
         return Some(false);
     }
-    // 图片输出：data[] / images[] / results[] / artifacts[]
+    // 输出容器：data[] / images[] / results[] / artifacts[]（图片 url、向量数组、排序打分）
     for key in ["data", "images", "results", "artifacts"] {
         if let Some(arr) = v.get(key).and_then(|a| a.as_array()) {
+            if arr.is_empty() {
+                return Some(false);
+            }
             for d in arr {
                 if d.is_object() {
                     if ["url", "b64_json", "image_url", "image"]
@@ -1368,11 +1371,24 @@ fn rhoc_obj_has_output(v: &Value) -> Option<bool> {
                     {
                         return Some(true);
                     }
+                    if ["embedding", "dense", "sparse"]
+                        .iter()
+                        .any(|f| rhoc_arr_nonempty(d, f))
+                    {
+                        return Some(true);
+                    }
+                    if ["relevance_score", "score"]
+                        .iter()
+                        .any(|f| d.get(*f).map(|n| !n.is_null()).unwrap_or(false))
+                    {
+                        return Some(true);
+                    }
                 } else if d.as_str().map(|s| !s.trim().is_empty()).unwrap_or(false) {
                     return Some(true);
                 }
             }
-            return Some(false);
+            // 容器非空但字段不认识：不能断定无输出，交 rhoc_decide 走保守计费
+            return None;
         }
     }
     // 顶层 text / output_text
@@ -1732,5 +1748,39 @@ mod cache_write_header_tests {
         let u = parse_usage_with_headers(chat_body(), Some(&h));
         assert_eq!(u.cache_write_1h, 700);
         assert_eq!(u.cache_write, 1000);
+    }
+}
+
+
+#[cfg(test)]
+mod rhoc_container_output_tests {
+    use super::*;
+
+    #[test]
+    fn rerank_results_count_as_output() {
+        let body = r#"{"id":"b3c7f38e","object":"list","results":[{"index":7,"relevance_score":0.7289}]}"#;
+        assert!(resp_has_output_content(Some(body)));
+    }
+
+    #[test]
+    fn embedding_data_counts_as_output() {
+        let body = r#"{"object":"list","data":[{"object":"embedding","index":0,"embedding":[0.032,-0.011]}]}"#;
+        assert!(resp_has_output_content(Some(body)));
+    }
+
+    #[test]
+    fn image_url_container_unchanged() {
+        assert!(resp_has_output_content(Some(r#"{"data":[{"url":"https://x/y.png"}]}"#)));
+    }
+
+    #[test]
+    fn empty_container_is_still_zero_output() {
+        assert!(!resp_has_output_content(Some(r#"{"results":[]}"#)));
+        assert!(!resp_has_output_content(Some(r#"{"data":[]}"#)));
+    }
+
+    #[test]
+    fn unknown_container_field_bills_conservatively() {
+        assert!(resp_has_output_content(Some(r#"{"data":[{"foo":1}]}"#)));
     }
 }
