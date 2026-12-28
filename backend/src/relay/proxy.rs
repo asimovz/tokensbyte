@@ -1098,12 +1098,7 @@ pub async fn record_and_bill_inner(p: BillRecord<'_>) {
         && !crate::relay::usage_extractor::resp_has_output_content(response_content.as_deref());
     let cost = if zero_output { 0.0 } else { cost };
     let billing_detail = if zero_output {
-        let tag = "零输出不计费（上游返回空输出，预扣已退回）";
-        Some(match billing_detail {
-            Some(d) if d.trim().is_empty() => tag.to_string(),
-            Some(d) => format!("{} | {}", d, tag),
-            None => tag.to_string(),
-        })
+        Some(append_zero_output_tag(billing_detail, pre_deducted))
     } else {
         billing_detail
     };
@@ -2475,4 +2470,52 @@ pub fn extract_request_video_urls(body: &serde_json::Value) -> Vec<String> {
     urls.sort();
     urls.dedup();
     urls
+}
+
+
+/// 零输出行的明细文案：只有本次真冻结过预扣才写「已退回」——
+/// 「退回」同时是 billing_refunded 徽标（api/logs.rs）与 TaskPoller 结算 CAS（relay/task.rs）的判据。
+fn append_zero_output_tag(billing_detail: Option<String>, pre_deducted: f64) -> String {
+    let pd = crate::money::round_money(pre_deducted);
+    let tag = if pd > 0.0 {
+        format!("零输出不计费（上游返回空输出，预扣 {:.6} 已退回）", pd)
+    } else {
+        "零输出不计费（上游返回空输出，本次不计费）".to_string()
+    };
+    match billing_detail {
+        Some(d) if d.trim().is_empty() => tag,
+        Some(d) => format!("{} | {}", d, tag),
+        None => tag,
+    }
+}
+
+#[cfg(test)]
+mod zero_output_detail_tag_tests {
+
+    #[test]
+    fn no_prepay_never_says_refunded() {
+        let d = super::append_zero_output_tag(None, 0.0);
+        assert_eq!(d, "零输出不计费（上游返回空输出，本次不计费）");
+        assert!(!d.contains("退回"));
+    }
+
+    #[test]
+    fn prepay_keeps_refund_word_and_amount() {
+        let d = super::append_zero_output_tag(None, 5.0);
+        assert_eq!(d, "零输出不计费（上游返回空输出，预扣 5.000000 已退回）");
+        assert!(d.contains("已退回"));
+    }
+
+    #[test]
+    fn keeps_existing_detail_prefix() {
+        let d = super::append_zero_output_tag(Some("异步任务预扣费冻结".to_string()), 0.0);
+        assert_eq!(d, "异步任务预扣费冻结 | 零输出不计费（上游返回空输出，本次不计费）");
+        assert!(!d.contains("退回"));
+    }
+
+    #[test]
+    fn blank_prefix_not_kept() {
+        let d = super::append_zero_output_tag(Some("   ".to_string()), 0.0);
+        assert_eq!(d, "零输出不计费（上游返回空输出，本次不计费）");
+    }
 }
