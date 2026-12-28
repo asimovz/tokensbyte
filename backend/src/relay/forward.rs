@@ -70,6 +70,9 @@ pub struct ResolvedForward {
     /// 渠道分组附加的自定义上游请求头（channels.config.extra_headers）；
     /// 在鉴权头之后追加，受保护键与含换行的名/值由后端跳过
     pub extra_headers: Vec<(String, String)>,
+    /// Seed-TTS 3.0 的缺省音色（config_json.default_voice）；请求未传 voice 时使用。
+    /// 音色走 URL 路径而非 body，因此路径必须带 `${voice}` 占位符
+    pub default_voice: String,
 }
 
 /// body_transform 声明式请求体转换指令（对应 config_json.body_transform 数组元素）。
@@ -133,6 +136,7 @@ impl Default for ResolvedForward {
             res_scene: HashMap::new(),
             body_transform: Vec::new(),
             extra_headers: Vec::new(),
+            default_voice: String::new(),
         }
     }
 }
@@ -1251,6 +1255,51 @@ pub async fn transform_request_body(
             })
         }
 
+        // 火山 Seed-TTS 3.0 新接口：OpenAI /v1/audio/speech → /api/v3/text-to-speech/${voice}/streaming
+        // 官方请求体: { text, model_id, output_format: {format, sample_rate, bit_rate}, enable_subtitle?, ... }
+        // 音色在 URL 路径里（由 relay::audio 替换 ${voice}），不进 body；
+        // 以克隆 + 剔除 OpenAI 专有字段的方式透传其余新接口参数
+        "volcengine_tts_v3" => {
+            let mut fwd = body.clone();
+            let text = body
+                .get("input")
+                .and_then(|v| v.as_str())
+                .or_else(|| body.get("text").and_then(|v| v.as_str()))
+                .unwrap_or("");
+            fwd["text"] = serde_json::json!(text);
+            fwd["model_id"] = serde_json::json!(model);
+            if fwd.get("output_format").is_none() {
+                fwd["output_format"] = serde_json::json!({
+                    "format": body
+                        .get("response_format")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("mp3"),
+                    "sample_rate": body
+                        .get("sample_rate")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(24000),
+                    "bit_rate": body
+                        .get("bit_rate")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(64000)
+                });
+            }
+            if let Some(obj) = fwd.as_object_mut() {
+                for key in [
+                    "input",
+                    "voice",
+                    "model",
+                    "response_format",
+                    "speed",
+                    "sample_rate",
+                    "bit_rate",
+                ] {
+                    obj.remove(key);
+                }
+            }
+            fwd
+        }
+
         _ => {
             let mut fwd = body.clone();
             fwd["model"] = serde_json::json!(model);
@@ -1868,6 +1917,11 @@ pub fn parse_forward_config(
         body_transform: parse_body_transform(config),
         // 不来自转发规则：由 resolve_forward_rule 按选中渠道分组填入
         extra_headers: Vec::new(),
+        default_voice: config
+            .get("default_voice")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
     }
 }
 

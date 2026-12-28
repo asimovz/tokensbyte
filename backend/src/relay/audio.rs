@@ -163,6 +163,30 @@ pub async fn audio_speech(
         // 挂载渠道分组的自定义请求头（规则命中与透传兜底两条路都覆盖）
         forward::apply_channel_provider(&mut resolved, &channel);
 
+        // Seed-TTS 3.0 把音色放在 URL 路径里：先定音色（body.voice → 规则 default_voice）、
+        // 校验字符集（防路径注入），再替换 ${voice}。不含占位符的既有规则不受影响。
+        if resolved.upstream_path.contains("${voice}") {
+            let voice = body
+                .get("voice")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(resolved.default_voice.trim())
+                .to_string();
+            if !is_safe_voice_id(&voice) {
+                return Err(AppError::BadRequest(
+                    "Invalid parameter: voice（需传入音色，或在转发规则中配置 default_voice；仅允许字母、数字、下划线与连字符）"
+                        .to_string(),
+                ));
+            }
+            resolved.upstream_path = resolved.upstream_path.replace("${voice}", &voice);
+        } else if resolved.target_type == "volcengine_tts_v3" {
+            tracing::warn!(
+                "[Audio] volcengine_tts_v3 规则路径未配置 voice 占位符，音色无法上送: path={}",
+                resolved.upstream_path
+            );
+        }
+
         // 模型映射：渠道内部映射 + 模型表别名映射
         let (final_resolved_model, mapping_source) =
             router::resolve_model(&channel, model, db_model.as_ref(), None);
@@ -203,7 +227,7 @@ pub async fn audio_speech(
                     .and_then(|r| r.get("text"))
                     .and_then(|v| v.as_str())
             })
-            .map(|s| s.chars().count() as i32)
+            .map(billing_chars)
             .unwrap_or(0);
 
         // 提取音频格式（OpenAI response_format / 火山 req_params.audio_params.format）
@@ -459,8 +483,60 @@ pub async fn audio_speech(
                             }
                         }
                     }
+                } else if resolved.target_type == "volcengine_tts_v3" {
+                    // Seed-TTS 3.0：NDJSON 整段读取后原样透传（不拼音频），按 final.usage.characters 计费
+                    let upstream_hdrs = resp.headers().clone();
+                    let upstream_ct = upstream_headers::header_str(&upstream_hdrs, "content-type")
+                        .unwrap_or("application/x-ndjson")
+                        .to_string();
+                    let raw_response = resp.text().await.unwrap_or_default();
+
+                    // HTTP 200 但业务失败：出现错误帧，或一帧音频都没有
+                    let err_msg = match detect_tts_v3_error(&raw_response) {
+                        Some(frame) => Some(match serde_json::from_str::<VolcTtsV3Frame>(&frame) {
+                            Ok(event) => format!(
+                                "火山 TTS 3.0 错误: code={}, message={}",
+                                event.code, event.message
+                            ),
+                            Err(_) => frame,
+                        }),
+                        None if !tts_v3_has_audio(&raw_response) => {
+                            Some("火山 TTS 3.0 未返回音频数据".to_string())
+                        }
+                        None => None,
+                    };
+                    if let Some(display_err) = err_msg {
+                        let latency_ms = start_time.elapsed().as_millis() as u32;
+                        let status_code = proxy::infer_error_status_code_from_str(&display_err);
+                        let bill = crate::relay::ha::FailBill::http(
+                            latency_ms,
+                            status_code,
+                            display_err.clone(),
+                            &request_content_str,
+                            upstream_body.to_string(),
+                        )
+                        .content(Some(raw_response))
+                        .client(display_err);
+                        return Err(crate::relay::ha::HaAttempt::park(
+                            &fail_buf,
+                            bill,
+                            Some(upstream_hdrs),
+                        ));
+                    }
+
+                    let chars = extract_tts_v3_usage(&raw_response).unwrap_or(request_text_chars);
+                    let summary = format!(
+                        "NDJSON 透传 {} bytes, {}字符",
+                        raw_response.len(),
+                        chars
+                    );
+                    let body = upstream_headers::with_content_type(
+                        &upstream_hdrs,
+                        &upstream_ct,
+                        raw_response,
+                    );
+                    (body, chars, summary)
                 } else {
-                    // 其他 target_type（如 openai）：直接透传上游二进制音频流
                     let upstream_hdrs = resp.headers().clone();
                     let upstream_ct = upstream_headers::header_str(&upstream_hdrs, "content-type")
                         .unwrap_or(audio_content_type(&response_format))
@@ -764,4 +840,311 @@ async fn record_volcengine_tts_error(
     })
     .await;
     status_code
+}
+
+// ── Seed-TTS 3.0 新接口（NDJSON）响应解析 ──────────────────────
+
+/// 新接口 NDJSON 帧：
+/// `{"event":"ready","session_id":…}` → `{"event":"audio","audio":"<base64>"}` ×N
+/// → `{"event":"final","usage":{"characters":N}}`；失败为 `{"event":"error","code":…,"message":…}`
+#[derive(serde::Deserialize)]
+struct VolcTtsV3Frame {
+    #[serde(default)]
+    event: String,
+    #[serde(default)]
+    code: i64,
+    #[serde(default)]
+    message: String,
+    #[serde(default)]
+    audio: Option<String>,
+    #[serde(default)]
+    usage: Option<VolcTtsV3Usage>,
+}
+
+/// 新接口用量（官方按「汉字计 2、其余计 1」统计）
+#[derive(serde::Deserialize)]
+struct VolcTtsV3Usage {
+    #[serde(default)]
+    characters: Option<i32>,
+}
+
+/// 逐行解析 NDJSON（兼容 `data:` 前缀），返回解析成功的帧及其原始 JSON 串。
+fn iter_tts_v3_frames(body_text: &str) -> Vec<(VolcTtsV3Frame, String)> {
+    let mut frames = Vec::new();
+    for line in body_text.lines() {
+        let json_str = tts_event_json_line(line);
+        if json_str.is_empty() {
+            continue;
+        }
+        if let Ok(frame) = serde_json::from_str::<VolcTtsV3Frame>(json_str) {
+            frames.push((frame, json_str.to_string()));
+        }
+    }
+    frames
+}
+
+/// 取一帧里的 `usage.characters`（后出现的覆盖先出现的，即取 final 帧的值）
+fn extract_tts_v3_usage(body_text: &str) -> Option<i32> {
+    let mut characters: Option<i32> = None;
+    for (frame, _) in iter_tts_v3_frames(body_text) {
+        if let Some(c) = frame.usage.and_then(|u| u.characters) {
+            characters = Some(c);
+        }
+    }
+    characters
+}
+
+/// 是否含非空音频帧。200 但一帧音频都没有 ⇒ 合成失败，不计费。
+fn tts_v3_has_audio(body_text: &str) -> bool {
+    iter_tts_v3_frames(body_text).into_iter().any(|(frame, _)| {
+        frame
+            .audio
+            .as_deref()
+            .map(|a| !a.trim().is_empty())
+            .unwrap_or(false)
+    })
+}
+
+/// 首个错误帧（`event == "error"` 或 `code != 0`）的原始 JSON；无错误返回 None
+fn detect_tts_v3_error(body_text: &str) -> Option<String> {
+    iter_tts_v3_frames(body_text)
+        .into_iter()
+        .find(|(frame, _)| frame.event == "error" || frame.code != 0)
+        .map(|(_, raw)| raw)
+}
+
+/// 从 SSE / NDJSON 的一行里取出 JSON 主体；非数据行返回空串
+fn tts_event_json_line(line: &str) -> &str {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return "";
+    }
+    if let Some(rest) = trimmed.strip_prefix("data: ") {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("data:") {
+        rest
+    } else {
+        trimmed
+    }
+}
+
+/// 音色 ID 白名单字符集：音色要拼进上游 URL 路径，须挡住 `/`、空格、`..` 等注入
+fn is_safe_voice_id(voice: &str) -> bool {
+    !voice.is_empty()
+        && voice
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+/// 上游语音合成的官方计数字径：汉字计 2、其余字符计 1，SSML 标签本身不计。
+/// 用于无 `usage` 时的兜底，也用于 OpenAI 透传语音规则（如 Qwen）的请求字符数。
+pub fn billing_chars(text: &str) -> i32 {
+    strip_ssml_tags(text)
+        .chars()
+        .map(|c| if is_han(c) { 2 } else { 1 })
+        .sum()
+}
+
+/// 剥离 `<…>` 形式的 SSML 标签（标签外的 `<` 视为正文）
+fn strip_ssml_tags(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '<' && chars.peek().is_some_and(|n| !n.is_whitespace()) {
+            for skipped in chars.by_ref() {
+                if skipped == '>' {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// CJK 表意文字（含简繁、日文汉字、韩文汉字与扩展区）；假名/谚文按 1 计
+fn is_han(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3400..=0x4DBF      // CJK 扩展 A
+            | 0x4E00..=0x9FFF // CJK 统一表意文字
+            | 0xF900..=0xFAFF // CJK 兼容表意文字
+            | 0x20000..=0x2FA1F // CJK 扩展 B–F、兼容表意文字补充
+    )
+}
+
+#[cfg(test)]
+mod tts_v3_transform_tests {
+    use super::*;
+
+    fn fwd_v3() -> forward::ResolvedForward {
+        forward::ResolvedForward {
+            target_type: "volcengine_tts_v3".to_string(),
+            upstream_path: "/api/v3/text-to-speech/${voice}/streaming".to_string(),
+            auth_type: "volcengine_tts".to_string(),
+            default_voice: "multi_female_tuanzi_v3_uranus_bigtts".to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn v3_builds_official_body_from_openai_fields() {
+        let resolved = fwd_v3();
+        let body = serde_json::json!({
+            "model": "doubao-seed-tts-3.0",
+            "input": "你好，欢迎使用语音合成。",
+            "voice": "zh_female_vv_uranus_bigtts",
+            "response_format": "mp3",
+            "speed": 1.2,
+            "enable_subtitle": false
+        });
+        let out =
+            forward::transform_request_body(&resolved, "seed-tts-3.0", &body, "音频", None, None)
+                .await;
+        assert_eq!(out["text"], "你好，欢迎使用语音合成。");
+        assert_eq!(out["model_id"], "seed-tts-3.0");
+        assert_eq!(out["output_format"]["format"], "mp3");
+        assert_eq!(out["output_format"]["sample_rate"], 24000);
+        assert_eq!(out["output_format"]["bit_rate"], 64000);
+        assert_eq!(out["enable_subtitle"], false);
+        // OpenAI 专有字段不得残留
+        for key in [
+            "input",
+            "voice",
+            "model",
+            "speed",
+            "response_format",
+            "sample_rate",
+            "bit_rate",
+        ] {
+            assert!(out.get(key).is_none(), "字段 {} 未被剔除: {}", key, out);
+        }
+    }
+
+    #[tokio::test]
+    async fn v3_keeps_explicit_output_format() {
+        let resolved = fwd_v3();
+        let body = serde_json::json!({
+            "model": "doubao-seed-tts-3.0",
+            "input": "hi",
+            "output_format": {"format": "pcm", "sample_rate": 16000, "bit_rate": 256000}
+        });
+        let out =
+            forward::transform_request_body(&resolved, "seed-tts-3.0", &body, "音频", None, None)
+                .await;
+        assert_eq!(out["output_format"]["format"], "pcm");
+        assert_eq!(out["output_format"]["sample_rate"], 16000);
+        assert_eq!(out["output_format"]["bit_rate"], 256000);
+    }
+
+    #[test]
+    fn v3_auth_headers_only_api_key() {
+        let resolved = fwd_v3();
+        let headers = forward::build_auth_headers(&resolved, "KEY123", true);
+        assert_eq!(
+            headers,
+            vec![("X-Api-Key".to_string(), "KEY123".to_string())]
+        );
+    }
+
+    #[test]
+    fn parses_default_voice_from_rule_config() {
+        let cfg = serde_json::json!({
+            "target_type": "volcengine_tts_v3",
+            "auth_type": "volcengine_tts",
+            "default_voice": "multi_female_tuanzi_v3_uranus_bigtts",
+            "path_rewrite": {"old": "/v1/audio/speech", "new": "/api/v3/text-to-speech/${voice}/streaming"}
+        });
+        let r = forward::parse_forward_config(&cfg, "/v1/audio/speech", "eid-1", None);
+        assert_eq!(r.target_type, "volcengine_tts_v3");
+        assert_eq!(r.default_voice, "multi_female_tuanzi_v3_uranus_bigtts");
+        assert_eq!(
+            r.upstream_path,
+            "/api/v3/text-to-speech/${voice}/streaming".to_string()
+        );
+        // 未配置该键的规则保持空串，不影响既有 target_type
+        let plain = forward::parse_forward_config(&serde_json::json!({}), "/v1/audio/speech", "", None);
+        assert_eq!(plain.default_voice, "");
+    }
+}
+
+#[cfg(test)]
+mod tts_v3_response_tests {
+    use super::*;
+
+    const SAMPLE: &str = r#"{"event":"ready","session_id":"sess-1"}
+{"audio":"//OExHsjg669lsGFUWVbXUh8yuT=","event":"audio"}
+{"audio":"//OExJAlW6atTsjLbTzD5PTgFaMKCRaZ=","event":"audio"}
+{"reason":"TTS_STREAM_FINAL_REASON_CLOSED","is_final":true,"event":"final","usage":{"characters":22}}"#;
+
+    #[test]
+    fn reads_usage_from_final_frame() {
+        assert_eq!(extract_tts_v3_usage(SAMPLE), Some(22));
+        assert!(tts_v3_has_audio(SAMPLE));
+        assert_eq!(detect_tts_v3_error(SAMPLE), None);
+    }
+
+    #[test]
+    fn missing_usage_falls_back_to_caller() {
+        let no_usage = "{\"event\":\"ready\"}\n{\"audio\":\"AAA=\",\"event\":\"audio\"}";
+        assert_eq!(extract_tts_v3_usage(no_usage), None);
+        assert!(tts_v3_has_audio(no_usage));
+    }
+
+    #[test]
+    fn detects_error_frame_and_empty_audio() {
+        let err = "{\"event\":\"error\",\"code\":45000001,\"message\":\"Invalid X-Api-Key\"}";
+        let raw = detect_tts_v3_error(err).expect("应识别为错误帧");
+        assert!(raw.contains("45000001"));
+        assert!(!tts_v3_has_audio(err));
+        // 200 + 只有 ready，没有音频帧：按失败处理
+        assert!(!tts_v3_has_audio("{\"event\":\"ready\"}"));
+    }
+
+    #[test]
+    fn ignores_non_json_lines() {
+        assert_eq!(extract_tts_v3_usage("event: message\ndata: not-json"), None);
+        assert_eq!(extract_tts_v3_usage("data: {\"usage\":{\"characters\":9}}"), Some(9));
+    }
+
+    #[test]
+    fn voice_id_charset_blocks_path_injection() {
+        assert!(is_safe_voice_id("multi_female_tuanzi_v3_uranus_bigtts"));
+        assert!(is_safe_voice_id("zh_female_vv_uranus_bigtts"));
+        // 音色 ID 不含点号；放行的话 `..` 就能改路径，故一并拒绝
+        for bad in [
+            "",
+            "seed-tts-3.0",
+            "../etc",
+            "a b",
+            "a/b",
+            "a?b=c",
+            "中文音色",
+            "a\nb",
+        ] {
+            assert!(!is_safe_voice_id(bad), "应拒绝: {:?}", bad);
+        }
+    }
+
+    #[test]
+    fn billing_chars_counts_han_double() {
+        // 「你好，欢迎使用语音合成。」= 10 汉字×2 + 2 中文标点×1 = 22，
+        // 与新接口 final.usage.characters 的实测值一致
+        assert_eq!(billing_chars("你好，欢迎使用语音合成。"), 22);
+        assert_eq!(billing_chars("hello"), 5);
+        assert_eq!(billing_chars(""), 0);
+        // 日文假名、韩文谚文按 1；汉字（含日文汉字）按 2
+        assert_eq!(billing_chars("あアア"), 3);
+        assert_eq!(billing_chars("한글"), 2);
+        assert_eq!(billing_chars("漢"), 2);
+        // CJK 扩展 B 区（非 BMP）同样按 2
+        assert_eq!(billing_chars("\u{20000}"), 2);
+        // SSML 标签不计入
+        assert_eq!(billing_chars("<speak>你好</speak>"), 4);
+        assert_eq!(billing_chars("<break time=\"500ms\"/>你好"), 4);
+        // 未转义的裸尖括号按标签剥掉（SSML 规范要求正文里的 < 写作 &lt;）
+        assert_eq!(billing_chars("a<b>c"), 2);
+        assert_eq!(billing_chars("1 &lt; 2 <speak>x</speak>"), 10);
+    }
 }
